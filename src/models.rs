@@ -37,6 +37,14 @@ impl AiProvider {
             AiProvider::Custom => "",
         }
     }
+
+    pub fn default_transcription_model(&self) -> &'static str {
+        match self {
+            AiProvider::Groq => "whisper-large-v3-turbo",
+            AiProvider::OpenAi => "whisper-1",
+            AiProvider::Custom => "",
+        }
+    }
 }
 
 /// Formato de salida de los clips y del video resumen.
@@ -72,6 +80,24 @@ fn default_true() -> bool {
     true
 }
 
+fn default_transcribe_max() -> usize {
+    15
+}
+
+fn default_transcription_language() -> String {
+    "es".to_string()
+}
+
+fn default_transcription_model() -> String {
+    AiProvider::default()
+        .default_transcription_model()
+        .to_string()
+}
+
+fn default_transcription_keywords() -> String {
+    "pentakill, quadrakill, triple kill, double kill, ace, shutdown, barón, dragón, Nashor, clutch, outplay, GG".to_string()
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -92,6 +118,22 @@ pub struct AppConfig {
     /// Crear además un video resumen que une los clips elegidos.
     #[serde(default = "default_true")]
     pub make_summary: bool,
+    /// Usar el codificador H.264 por GPU si hay uno que funcione.
+    #[serde(default = "default_true")]
+    pub use_gpu_encoder: bool,
+    /// Transcribir con Whisper el audio de los mejores candidatos.
+    #[serde(default = "default_true")]
+    pub transcribe: bool,
+    #[serde(default = "default_transcription_model")]
+    pub transcription_model: String,
+    /// Código de idioma (p. ej. "es"); vacío = detección automática.
+    #[serde(default = "default_transcription_language")]
+    pub transcription_language: String,
+    #[serde(default = "default_transcribe_max")]
+    pub transcribe_max: usize,
+    /// Palabras clave que se pasan como `prompt` para ayudar al reconocimiento.
+    #[serde(default = "default_transcription_keywords")]
+    pub transcription_keywords: String,
 }
 
 impl Default for AppConfig {
@@ -111,6 +153,12 @@ impl Default for AppConfig {
             output_format: OutputFormat::default(),
             export_individual: true,
             make_summary: true,
+            use_gpu_encoder: true,
+            transcribe: true,
+            transcription_model: provider.default_transcription_model().to_string(),
+            transcription_language: default_transcription_language(),
+            transcribe_max: default_transcribe_max(),
+            transcription_keywords: default_transcription_keywords(),
         }
     }
 }
@@ -136,6 +184,11 @@ impl fmt::Debug for AppConfig {
             .field("output_format", &self.output_format)
             .field("export_individual", &self.export_individual)
             .field("make_summary", &self.make_summary)
+            .field("use_gpu_encoder", &self.use_gpu_encoder)
+            .field("transcribe", &self.transcribe)
+            .field("transcription_model", &self.transcription_model)
+            .field("transcription_language", &self.transcription_language)
+            .field("transcribe_max", &self.transcribe_max)
             .finish()
     }
 }
@@ -182,6 +235,9 @@ pub struct CandidateSegment {
     pub mean_db: f32,
     pub baseline_db: f32,
     pub score: f32,
+    /// Lo dicho en el tramo (voz del streamer y del anunciador), si se transcribió.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +261,7 @@ pub enum Stage {
     Idle,
     CheckingFfmpeg,
     Analyzing,
+    Transcribing,
     QueryingAi,
     /// La IA ya propuso clips; la UI espera que el usuario elija y edite.
     AwaitingSelection,
@@ -221,6 +278,7 @@ impl Stage {
             Stage::Idle => "En espera",
             Stage::CheckingFfmpeg => "Comprobando ffmpeg",
             Stage::Analyzing => "Analizando audio",
+            Stage::Transcribing => "Transcribiendo audio",
             Stage::QueryingAi => "Consultando a la IA",
             Stage::AwaitingSelection => "Elige los clips",
             Stage::Exporting => "Exportando clips",
@@ -258,6 +316,15 @@ pub enum ProgressEvent {
 pub struct ExportOptions {
     pub reencode: bool,
     pub format: OutputFormat,
+    /// Permitir el codificador por GPU (si se detecta uno).
+    pub use_gpu: bool,
+}
+
+impl ExportOptions {
+    /// Si hay que recodificar (formato vertical o petición explícita).
+    pub fn needs_reencode(&self) -> bool {
+        self.reencode || self.format.is_vertical()
+    }
 }
 
 /// Fila editable de la UI de revisión.

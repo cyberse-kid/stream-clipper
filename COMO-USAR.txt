@@ -49,6 +49,17 @@ PARA SACAR CLIPS
 IMPORTANTE: la app NO sube nada a redes sociales ni a YouTube. Cuando
 termine, sube tu mismo los archivos a mano donde quieras.
 
+TRANSCRIPCION DE VOZ (jugadas y titulos)
+----------------------------------------
+Por defecto la app "escucha" los mejores momentos con Whisper para saber
+que se dijo (por ejemplo "PENTAKILL") y asi elegir mejor los clips y
+poner titulos reales. Se configura en "Transcripcion de voz" (a la
+izquierda): puedes cambiar el idioma (vacio = automatico) y cuantos
+tramos transcribir.
+PRIVACIDAD: se envia a tu proveedor (Groq/OpenAI) solo el audio de los
+tramos candidatos, nunca el video. Si no quieres enviar audio, desmarca
+"Transcribir voz". Si tu proveedor no la ofrece, la app sigue sin ella.
+
 OPCIONAL: ACCESO DIRECTO
 ------------------------
 Clic derecho sobre StreamClipper.exe -> "Enviar a" -> "Escritorio

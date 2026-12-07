@@ -1,69 +1,132 @@
 //! Video resumen: une los clips elegidos en un solo MP4.
+//!
+//! Cada tramo se renderiza por separado (un solo decodificador a la vez) con
+//! los parámetros unificados de `encode`, y luego se unen con el demuxer
+//! concat sin recodificar. Si los clips sueltos ya están exportados con esos
+//! mismos parámetros, `concat_clips` los une directamente.
 
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::export::{probe_streams, sanitize_filename, unique_path, vertical_graph};
-use super::{FfmpegPaths, MediaError, drain_stderr, hidden_command, join_stderr};
-use crate::models::{ClipSuggestion, OutputFormat};
+use super::encode::{Render, render, run_child};
+use super::export::{probe_streams, sanitize_filename, unique_path};
+use super::{Ctx, FfmpegPaths, MediaError, hidden_command};
+use crate::models::{ClipSuggestion, ExportOptions};
 
-/// Duración del fundido de entrada/salida de cada clip (segundos).
-const FADE_SEC: f64 = 0.3;
+/// Parte del progreso reservada al paso final de concat.
+const CONCAT_SHARE: f64 = 0.03;
 
-/// Construye el `-filter_complex` para unir `segments` (duraciones en segundos)
-/// con `format`. Cada entrada `i` es un `-ss -t -i` independiente.
-fn build_graph(durations: &[f64], format: OutputFormat) -> String {
-    let n = durations.len();
-    let mut parts: Vec<String> = Vec::with_capacity(n * 3 + 1);
-    for (i, dur) in durations.iter().enumerate() {
-        let fade = FADE_SEC.min(dur / 3.0);
-        let out_start = (dur - fade).max(0.0);
-        let src = format!("{i}:v");
-        let norm = match vertical_graph(format, &src, &format!("c{i}"), &format!("n{i}")) {
-            Some(g) => format!("{g};[n{i}]fps=30"),
-            None => format!("[{src}]scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,fps=30"),
-        };
-        parts.push(format!(
-            "{norm},fade=t=in:st=0:d={fade:.3},fade=t=out:st={out_start:.3}:d={fade:.3}[v{i}]"
-        ));
-        parts.push(format!(
-            "[{i}:a]aresample=48000,aformat=channel_layouts=stereo,\
-             afade=t=in:st=0:d={fade:.3},afade=t=out:st={out_start:.3}:d={fade:.3}[a{i}]"
+/// Carpeta temporal oculta dentro de `output_dir`; se borra al soltarla
+/// (también en error, cancelación o pánico).
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create(base: &Path) -> Result<Self, MediaError> {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!(".sc_tmp_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let guard = Self(dir);
+        #[cfg(windows)]
+        {
+            let _ = hidden_command(Path::new("attrib"))
+                .arg("+h")
+                .arg(&guard.0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Línea del archivo de lista de concat (comillas simples escapadas).
+fn concat_line(path: &Path) -> String {
+    let p = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('\'', "'\\''");
+    format!("file '{p}'\n")
+}
+
+/// Une `files` (ya codificados con parámetros idénticos) en `out` con `-c copy`.
+fn concat_copy(
+    paths: &FfmpegPaths,
+    files: &[PathBuf],
+    list_dir: &Path,
+    out: &Path,
+    ctx: &Ctx,
+) -> Result<(), MediaError> {
+    let list = list_dir.join("lista.txt");
+    let text: String = files.iter().map(|f| concat_line(f)).collect();
+    std::fs::write(&list, text)?;
+    let mut cmd = hidden_command(&paths.ffmpeg);
+    cmd.args(["-hide_banner", "-nostdin", "-v", "error"])
+        .args(["-f", "concat", "-safe", "0", "-i"])
+        .arg(&list)
+        .args(["-c", "copy", "-movflags", "+faststart", "-y"])
+        .arg(out);
+    run_child(cmd, ctx.cancel, out, None)
+}
+
+fn summary_path(input: &Path, output_dir: &Path) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(sanitize_filename)
+        .unwrap_or_else(|| "video".to_string());
+    unique_path(output_dir, &format!("resumen_{stem}"), "mp4")
+}
+
+/// Une clips ya exportados con los parámetros unificados (en el orden dado)
+/// sin recodificar. Casi instantáneo. `source` solo da nombre al archivo.
+pub fn concat_clips(
+    paths: &FfmpegPaths,
+    clips: &[PathBuf],
+    source: &Path,
+    output_dir: &Path,
+    ctx: &mut Ctx,
+) -> Result<PathBuf, MediaError> {
+    if clips.is_empty() {
+        return Err(MediaError::InvalidMedia(
+            "No hay clips seleccionados para crear el video resumen.".into(),
         ));
     }
-    let inputs: String = (0..n).map(|i| format!("[v{i}][a{i}]")).collect();
-    parts.push(format!("{inputs}concat=n={n}:v=1:a=1[vout][aout]"));
-    parts.join(";")
+    if ctx.is_cancelled() {
+        return Err(MediaError::Cancelled);
+    }
+    std::fs::create_dir_all(output_dir)?;
+    let tmp = TempDir::create(output_dir)?;
+    let out = summary_path(source, output_dir);
+    (ctx.progress)(0.0);
+    concat_copy(paths, clips, &tmp.0, &out, ctx)?;
+    (ctx.progress)(1.0);
+    Ok(out)
 }
 
-/// Interpreta una línea de `-progress` y devuelve los microsegundos de salida.
-fn parse_progress_us(line: &str) -> Option<i64> {
-    let v = line
-        .strip_prefix("out_time_us=")
-        .or_else(|| line.strip_prefix("out_time_ms="))?;
-    v.trim().parse::<i64>().ok()
-}
-
-/// Crea un MP4 único con los `clips` en el orden dado.
+/// Crea un MP4 único con los `clips` en el orden de inicio.
 ///
-/// Trabaja desde el VIDEO ORIGINAL (`input`), no desde los clips exportados,
-/// de modo que funciona aunque no se exporten clips individuales. Siempre
-/// recodifica (H.264/AAC) para poder unir segmentos y aplicar `format`.
-/// Los clips se ordenan por inicio. Cada clip es una entrada de ffmpeg con
-/// búsqueda rápida (`-ss` antes de `-i`); el límite práctico es de unas
-/// pocas decenas de clips (~20 es cómodo): más entradas abren más veces el
-/// archivo y alargan el grafo, aunque sigue funcionando.
-/// `on_progress` recibe una fracción 0.0..=1.0. Devuelve la ruta del archivo.
+/// Trabaja desde el VIDEO ORIGINAL (`input`): renderiza cada tramo por
+/// separado y en secuencia (RAM baja) a una carpeta temporal oculta y los une
+/// con concat sin recodificar. Siempre recodifica (H.264/AAC) para aplicar
+/// `opts.format`. Progreso 0..=1 repartido por duración de cada tramo más un
+/// paso final corto de concat. Devuelve la ruta del archivo.
 pub fn build_summary(
     paths: &FfmpegPaths,
     input: &Path,
     output_dir: &Path,
     clips: &[ClipSuggestion],
-    format: OutputFormat,
-    cancel: &AtomicBool,
-    on_progress: &mut dyn FnMut(f32),
+    opts: &ExportOptions,
+    ctx: &mut Ctx,
 ) -> Result<PathBuf, MediaError> {
     if clips.is_empty() {
         return Err(MediaError::InvalidMedia(
@@ -88,8 +151,7 @@ pub fn build_summary(
         }
         segments.push((start, c.end_sec - start));
     }
-    let durations: Vec<f64> = segments.iter().map(|s| s.1).collect();
-    let total_us = (durations.iter().sum::<f64>() * 1_000_000.0).max(1.0);
+    let total: f64 = segments.iter().map(|s| s.1).sum::<f64>().max(1e-6);
 
     let (has_video, has_audio) = probe_streams(paths, input)?;
     if !has_video {
@@ -104,107 +166,55 @@ pub fn build_summary(
     }
 
     std::fs::create_dir_all(output_dir)?;
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(sanitize_filename)
-        .unwrap_or_else(|| "video".to_string());
-    let out = unique_path(output_dir, &format!("resumen_{stem}"), "mp4");
+    let tmp = TempDir::create(output_dir)?;
+    let out = summary_path(input, output_dir);
 
-    let mut cmd = hidden_command(&paths.ffmpeg);
-    cmd.args(["-hide_banner", "-nostdin", "-v", "error"]);
-    for (start, dur) in &segments {
-        cmd.arg("-ss")
-            .arg(format!("{start:.3}"))
-            .arg("-t")
-            .arg(format!("{dur:.3}"))
-            .arg("-i")
-            .arg(input);
-    }
-    cmd.arg("-filter_complex")
-        .arg(build_graph(&durations, format))
-        .args(["-map", "[vout]", "-map", "[aout]"])
-        .args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "21",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-            "-movflags",
-            "+faststart",
-            "-progress",
-            "pipe:1",
-            "-nostats",
-            "-y",
-        ])
-        .arg(&out)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|source| MediaError::Spawn {
-        tool: "ffmpeg",
-        source,
-    })?;
-    let stderr_handle = child.stderr.take().map(drain_stderr);
-    let stdout = child.stdout.take();
-
+    let seg_share = 1.0 - CONCAT_SHARE;
+    let mut done = 0.0f64;
     let mut last_reported = 0.0f32;
-    if let Some(stdout) = stdout {
-        for line in BufReader::new(stdout).lines() {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = join_stderr(stderr_handle);
-                let _ = std::fs::remove_file(&out);
-                return Err(MediaError::Cancelled);
-            }
-            let Ok(line) = line else { break };
-            if let Some(us) = parse_progress_us(&line) {
-                let frac = (us.max(0) as f64 / total_us).clamp(0.0, 1.0) as f32;
-                if frac - last_reported >= 0.01 {
-                    last_reported = frac;
-                    on_progress(frac);
-                }
-            }
+    let mut parts: Vec<PathBuf> = Vec::with_capacity(segments.len());
+    for (i, (start, dur)) in segments.iter().enumerate() {
+        if ctx.is_cancelled() {
+            return Err(MediaError::Cancelled);
         }
+        let seg = tmp.0.join(format!("seg_{i:03}.mp4"));
+        let label = format!("Tramo {} del resumen", i + 1);
+        let job = Render {
+            input,
+            start: *start,
+            duration: *dur,
+            format: opts.format,
+            has_audio: true,
+            use_gpu: opts.use_gpu,
+            out: &seg,
+            label: &label,
+        };
+        let progress = &mut *ctx.progress;
+        let mut on_secs = |secs: f64| {
+            let frac = ((done + secs.min(*dur)) / total * seg_share) as f32;
+            if frac - last_reported >= 0.01 {
+                last_reported = frac;
+                progress(frac);
+            }
+        };
+        render(paths, &job, ctx.cancel, &mut *ctx.log, &mut on_secs)?;
+        done += dur;
+        parts.push(seg);
     }
-    if cancel.load(Ordering::Relaxed) {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = join_stderr(stderr_handle);
-        let _ = std::fs::remove_file(&out);
+    if ctx.is_cancelled() {
         return Err(MediaError::Cancelled);
     }
-    let status = match child.wait() {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = join_stderr(stderr_handle);
-            let _ = std::fs::remove_file(&out);
-            return Err(MediaError::Io(e));
-        }
-    };
-    let err_tail = join_stderr(stderr_handle);
-    if !status.success() {
-        let _ = std::fs::remove_file(&out);
-        return Err(MediaError::ProcessFailed {
-            tool: "ffmpeg",
-            code: status.code(),
-            stderr: err_tail,
-        });
-    }
-    on_progress(1.0);
+    concat_copy(paths, &parts, &tmp.0, &out, ctx)?;
+    (ctx.progress)(1.0);
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::export::export_clip;
+    use crate::models::OutputFormat;
+    use std::sync::atomic::AtomicBool;
 
     fn sug(start: f64, end: f64) -> ClipSuggestion {
         ClipSuggestion {
@@ -215,23 +225,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn progress_parsing() {
-        assert_eq!(parse_progress_us("out_time_us=1500000"), Some(1_500_000));
-        assert_eq!(parse_progress_us("out_time_ms=42"), Some(42));
-        assert_eq!(parse_progress_us("out_time_us=N/A"), None);
-        assert_eq!(parse_progress_us("progress=continue"), None);
-    }
-
-    #[test]
-    fn graph_shape() {
-        let g = build_graph(&[2.0, 2.0], OutputFormat::Original);
-        assert!(g.contains("[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,fps=30"));
-        assert!(g.contains("[1:a]aresample=48000"));
-        assert!(g.ends_with("[v0][a0][v1][a1]concat=n=2:v=1:a=1[vout][aout]"));
-        let g = build_graph(&[2.0], OutputFormat::VerticalCrop);
-        assert!(g.contains("[0:v]crop="));
-        assert!(g.contains("[n0]fps=30"));
+    fn opts(format: OutputFormat, use_gpu: bool) -> ExportOptions {
+        ExportOptions {
+            reencode: false,
+            format,
+            use_gpu,
+        }
     }
 
     #[test]
@@ -241,16 +240,31 @@ mod tests {
             ffprobe: "x".into(),
             ffplay: None,
         };
+        let cancel = AtomicBool::new(false);
+        let mut ctx = Ctx {
+            cancel: &cancel,
+            progress: &mut |_| {},
+            log: &mut |_| {},
+        };
         let r = build_summary(
             &paths,
             Path::new("in.mp4"),
             Path::new("."),
             &[],
-            OutputFormat::Original,
-            &AtomicBool::new(false),
-            &mut |_| {},
+            &opts(OutputFormat::Original, false),
+            &mut ctx,
         );
         assert!(matches!(r, Err(MediaError::InvalidMedia(_))));
+        let r = concat_clips(&paths, &[], Path::new("in.mp4"), Path::new("."), &mut ctx);
+        assert!(matches!(r, Err(MediaError::InvalidMedia(_))));
+    }
+
+    #[test]
+    fn concat_line_escapes() {
+        assert_eq!(
+            concat_line(Path::new("C:\\a b\\it's.mp4")),
+            "file 'C:/a b/it'\\''s.mp4'\n"
+        );
     }
 
     fn probe(paths: &FfmpegPaths, file: &Path, entries: &str, of: &str) -> String {
@@ -262,12 +276,8 @@ mod tests {
             .unwrap_or_default()
     }
 
-    #[test]
-    fn integration_summary() {
-        let Ok(paths) = crate::media::ffmpeg::resolve(None) else {
-            return;
-        };
-        let src = std::env::temp_dir().join(format!("sc_sum_src_{}.mp4", std::process::id()));
+    fn make_src(paths: &FfmpegPaths, tag: &str) -> Option<PathBuf> {
+        let src = std::env::temp_dir().join(format!("sc_{tag}_src_{}.mp4", std::process::id()));
         let ok = hidden_command(&paths.ffmpeg)
             .args(["-hide_banner", "-nostdin", "-v", "error", "-y"])
             .args([
@@ -283,22 +293,45 @@ mod tests {
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        if !ok {
+        ok.then_some(src)
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with(".sc_tmp"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn integration_summary() {
+        let Ok(paths) = crate::media::ffmpeg::resolve(None) else {
             return;
-        }
+        };
+        let Some(src) = make_src(&paths, "sum") else {
+            return;
+        };
         let out_dir = std::env::temp_dir().join(format!("sc_sum_out_{}", std::process::id()));
         // Desordenados a propósito: se ordenan por inicio.
         let clips = [sug(12.0, 14.0), sug(2.0, 4.0), sug(6.0, 8.0)];
         for format in [OutputFormat::Original, OutputFormat::VerticalBlur] {
             let mut last = 0.0f32;
+            let cancel = AtomicBool::new(false);
             let r = build_summary(
                 &paths,
                 &src,
                 &out_dir,
                 &clips,
-                format,
-                &AtomicBool::new(false),
-                &mut |p| last = p,
+                &opts(format, true),
+                &mut Ctx {
+                    cancel: &cancel,
+                    progress: &mut |p| last = p,
+                    log: &mut |_| {},
+                },
             );
             let Ok(path) = r else {
                 panic!("summary failed ({format:?}): {r:?}");
@@ -313,21 +346,92 @@ mod tests {
                 let size = probe(&paths, &path, "stream=width,height", "csv=s=x:p=0");
                 assert!(size.starts_with("1080x1920"), "{size}");
             }
+            assert!(leftovers(&out_dir).is_empty(), "temporales sin borrar");
         }
-        // Cancelación: no deja parcial.
+        // Cancelación: no deja parcial ni temporales.
         let before = std::fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0);
+        let cancel = AtomicBool::new(true);
         let r = build_summary(
             &paths,
             &src,
             &out_dir,
             &clips,
-            OutputFormat::Original,
-            &AtomicBool::new(true),
-            &mut |_| {},
+            &opts(OutputFormat::Original, false),
+            &mut Ctx {
+                cancel: &cancel,
+                progress: &mut |_| {},
+                log: &mut |_| {},
+            },
         );
         assert!(matches!(r, Err(MediaError::Cancelled)));
         let after = std::fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0);
         assert_eq!(before, after);
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn integration_concat_prerendered() {
+        let Ok(paths) = crate::media::ffmpeg::resolve(None) else {
+            return;
+        };
+        let Some(src) = make_src(&paths, "cat") else {
+            return;
+        };
+        let out_dir = std::env::temp_dir().join(format!("sc_cat_out_{}", std::process::id()));
+        let o = opts(OutputFormat::VerticalBlur, true);
+        let cancel = AtomicBool::new(false);
+        let mut files = Vec::new();
+        let mut sum = 0.0;
+        for (i, (a, b)) in [(2.0, 4.0), (6.0, 9.0), (12.0, 14.0)].iter().enumerate() {
+            let r = export_clip(
+                &paths,
+                &src,
+                &out_dir,
+                i + 1,
+                &sug(*a, *b),
+                &o,
+                &mut Ctx {
+                    cancel: &cancel,
+                    progress: &mut |_| {},
+                    log: &mut |_| {},
+                },
+            );
+            let Ok(c) = r else {
+                panic!("export_clip falló: {r:?}");
+            };
+            sum += c.duration_sec;
+            files.push(c.path);
+        }
+        let started = std::time::Instant::now();
+        let r = concat_clips(
+            &paths,
+            &files,
+            &src,
+            &out_dir,
+            &mut Ctx {
+                cancel: &cancel,
+                progress: &mut |_| {},
+                log: &mut |_| {},
+            },
+        );
+        let Ok(path) = r else {
+            panic!("concat falló: {r:?}");
+        };
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "concat debería ser casi instantáneo"
+        );
+        let dur: f64 = probe(&paths, &path, "format=duration", "default=nw=1:nk=1")
+            .parse()
+            .unwrap_or(0.0);
+        assert!((dur - sum).abs() <= 0.5, "duración {dur} vs suma {sum}");
+        let size = probe(&paths, &path, "stream=width,height", "csv=s=x:p=0");
+        assert!(size.starts_with("1080x1920"), "{size}");
+        assert!(leftovers(&out_dir).is_empty(), "temporales sin borrar");
+        // Los clips sueltos siguen ahí.
+        assert!(files.iter().all(|f| f.is_file()));
 
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_dir_all(&out_dir);

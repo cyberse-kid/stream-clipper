@@ -237,6 +237,7 @@ fn build_segments(
                 mean_db: mean,
                 baseline_db: seg.baseline,
                 score,
+                transcript: None,
             }
         })
         .collect();

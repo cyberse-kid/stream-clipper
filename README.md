@@ -36,6 +36,10 @@ target\release\stream-clipper.exe
 
 La aplicación **no sube nada** a redes sociales ni a YouTube: los archivos generados se suben a mano.
 
+## Transcripción de voz
+
+Si está activada (**Transcripción de voz** en Ajustes, activa por defecto), tras detectar los candidatos la app transcribe con Whisper (`whisper-large-v3-turbo` en Groq, `whisper-1` en OpenAI) el audio de los mejores tramos (hasta **Máx. tramos a transcribir**, 15 por defecto). La IA recibe lo dicho (voz del streamer y anunciador del juego, p. ej. "PENTAKILL") para priorizar jugadas destacadas y escribir títulos concretos. Puedes ajustar el modelo, el idioma (vacío = automático) y las palabras clave que ayudan al reconocimiento. Si tu proveedor no ofrece transcripción o falla, el análisis continúa sin ella.
+
 ## Opciones
 
 - **Copia rápida vs recodificar**: la copia rápida (stream copy) es casi instantánea pero corta en fotogramas clave, así que los límites pueden no ser exactos. Recodificar da cortes precisos pero tarda más.
@@ -47,7 +51,7 @@ Se guarda en `%APPDATA%\StreamClipper\config\config.toml` (es decir, `C:\Users\<
 
 ## Privacidad
 
-A la IA solo se envía un resumen JSON de métricas de audio (tiempos, niveles); nunca el video ni el audio. La API key se guarda **en texto plano** en el archivo de configuración local, así que no lo compartas.
+A la IA se envía un resumen JSON de métricas de audio (tiempos, niveles) y, si la transcripción está activada, el texto de los tramos candidatos. A tu proveedor se envía solo el audio de esos tramos (mono, comprimido), nunca el video; los archivos temporales se borran al terminar. Desactiva **Transcribir voz** si no quieres enviar audio. La API key se guarda **en texto plano** en el archivo de configuración local, así que no lo compartas.
 
 ## Arquitectura
 

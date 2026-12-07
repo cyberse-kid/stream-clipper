@@ -1,12 +1,14 @@
 //! Cliente de API de IA compatible con OpenAI.
 //! Nunca debe incluirse la API key en mensajes de error ni logs.
 
-use std::time::Duration;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::models::{AppConfig, CandidateSegment, ClipSuggestion};
+use crate::models::{AiProvider, AppConfig, CandidateSegment, ClipSuggestion};
 
 #[derive(Debug, Error)]
 pub enum AiError {
@@ -24,19 +26,32 @@ pub enum AiError {
     Http { status: u16, body: String },
     #[error("respuesta de la API no válida: {0}")]
     BadResponse(String),
+    #[error("Tu proveedor no ofrece transcripción")]
+    TranscriptionUnsupported,
+    #[error("operación cancelada")]
+    Cancelled,
 }
 
 const SYSTEM_PROMPT: &str = "Eres un editor de clips para streamers que están empezando. \
-Recibes segmentos candidatos detectados SOLO por métricas de audio (picos de volumen y energía \
-frente al nivel base: risas, gritos, reacciones, momentos intensos). No conoces el contenido real del vídeo.\n\
+Recibes segmentos candidatos detectados por métricas de audio (picos de volumen y energía \
+frente al nivel base: risas, gritos, reacciones, momentos intensos). No ves el vídeo.\n\
+Algunos candidatos traen el campo transcript: lo que se dijo en ese tramo (voz del streamer y \
+anunciador del juego). Úsalo para priorizar jugadas destacadas (pentakill, quadrakill, ace, \
+clutch, risas, gritos, reacciones) por encima de candidatos solo con volumen alto, y para \
+escribir títulos concretos basados en lo dicho. No inventes lo que no aparece en el transcript; \
+sin transcript, usa títulos genéricos pero llamativos.\n\
 Elige los mejores clips, hasta max_clips, priorizando score alto y picos marcados (peak_db muy por encima de baseline_db). \
 Evita clips que se solapen entre sí. Puedes ajustar ligeramente start/end, pero siempre dentro del rango \
 del candidato (±5 s) y respetando min_clip_sec y max_clip_sec de duración.\n\
-Escribe títulos cortos (máximo 60 caracteres), atractivos y en español, sin inventar detalles concretos \
-del contenido que no puedes conocer; usa títulos genéricos pero llamativos, por ejemplo \
-\"Reacción explosiva al minuto 12\". El campo reason debe ser breve y explicar la métrica que justifica el clip.\n\
+Escribe títulos cortos (máximo 60 caracteres), atractivos y en español, por ejemplo \
+\"¡PENTAKILL en la pelea del Barón!\" (solo si el transcript lo respalda) o \
+\"Reacción explosiva al minuto 12\". El campo reason debe ser breve: explica la métrica que justifica \
+el clip y, si hay transcript, puede citar brevemente lo dicho.\n\
 Responde SOLO con un objeto JSON, sin texto adicional, con este formato: \
 {\"clips\":[{\"start_sec\":number,\"end_sec\":number,\"title\":string,\"reason\":string}]}";
+
+/// Máximo de caracteres de transcript por candidato que se envían a la IA.
+const MAX_TRANSCRIPT_CHARS: usize = 400;
 
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -118,6 +133,17 @@ pub fn select_clips(
         return Ok(vec![]);
     }
 
+    // Los transcripts se recortan para no inflar el prompt.
+    let candidates: Vec<CandidateSegment> = candidates
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            c.transcript = c
+                .transcript
+                .map(|t| truncate_chars(t.trim(), MAX_TRANSCRIPT_CHARS));
+            c
+        })
+        .collect();
     let summary = json!({
         "video_duration_sec": video_duration_sec,
         "max_clips": cfg.max_clips,
@@ -159,6 +185,151 @@ pub fn select_clips(
             AiError::BadResponse("la respuesta no contiene choices[0].message.content".into())
         })?;
     parse_suggestions(content, video_duration_sec, cfg)
+}
+
+/// Cuerpo `multipart/form-data`: campos de texto y un archivo (el último).
+fn build_multipart(
+    boundary: &str,
+    fields: &[(&str, &str)],
+    file_field: &str,
+    file_name: &str,
+    file_content_type: &str,
+    file_bytes: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(file_bytes.len() + 1024);
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{file_name}\"\r\nContent-Type: {file_content_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(file_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+fn random_boundary() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("----StreamClipper{:x}{:x}", nanos, std::process::id())
+}
+
+/// Extrae el texto de `{"text": "..."}`.
+fn parse_transcription(body: &str) -> Result<String, AiError> {
+    let v: Value = serde_json::from_str(body)
+        .map_err(|_| AiError::BadResponse("la respuesta de transcripción no es JSON".into()))?;
+    v.get("text")
+        .and_then(Value::as_str)
+        .map(|t| t.trim().to_string())
+        .ok_or_else(|| AiError::BadResponse("la respuesta no contiene el campo text".into()))
+}
+
+/// Espera `dur` comprobando la cancelación cada 100 ms.
+fn sleep_cancellable(dur: Duration, cancel: &AtomicBool) -> Result<(), AiError> {
+    let end = Instant::now() + dur;
+    while Instant::now() < end {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiError::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AiError::Cancelled);
+    }
+    Ok(())
+}
+
+const TRANSCRIBE_ATTEMPTS: u32 = 3;
+const MAX_RETRY_WAIT_SEC: u64 = 30;
+
+/// Transcribe un archivo de audio con `{base}/audio/transcriptions` (Whisper).
+/// Reintenta hasta 3 veces ante 429, respetando `retry-after` si existe.
+pub fn transcribe(
+    cfg: &AppConfig,
+    audio_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<String, AiError> {
+    let key = cfg.api_key.trim();
+    if key.is_empty() {
+        return Err(AiError::MissingApiKey);
+    }
+    if cfg.base_url.trim().is_empty() {
+        return Err(AiError::InvalidConfig("falta la URL base".into()));
+    }
+    let model = cfg.transcription_model.trim();
+    if model.is_empty() {
+        return Err(AiError::InvalidConfig(
+            "falta el modelo de transcripción".into(),
+        ));
+    }
+    let bytes = std::fs::read(audio_path)
+        .map_err(|e| AiError::InvalidConfig(format!("no se pudo leer el audio: {e}")))?;
+
+    let language = cfg.transcription_language.trim();
+    let keywords = cfg.transcription_keywords.trim();
+    let mut fields: Vec<(&str, &str)> = vec![("model", model)];
+    if !language.is_empty() {
+        fields.push(("language", language));
+    }
+    if !keywords.is_empty() {
+        fields.push(("prompt", keywords));
+    }
+    fields.push(("response_format", "json"));
+    fields.push(("temperature", "0"));
+    let boundary = random_boundary();
+    let body = build_multipart(
+        &boundary,
+        &fields,
+        "file",
+        "segment.ogg",
+        "audio/ogg",
+        &bytes,
+    );
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+
+    let url = format!("{}/audio/transcriptions", base(cfg));
+    let agent = agent();
+    for attempt in 1..=TRANSCRIBE_ATTEMPTS {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiError::Cancelled);
+        }
+        let mut resp = agent
+            .post(&url)
+            .header("Authorization", format!("Bearer {key}"))
+            .header("Content-Type", &content_type)
+            .send(&body[..])
+            .map_err(map_transport)?;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let text = resp.body_mut().read_to_string().map_err(map_transport)?;
+        if status == 429 && attempt < TRANSCRIBE_ATTEMPTS {
+            let wait = retry_after
+                .unwrap_or(1u64 << attempt)
+                .min(MAX_RETRY_WAIT_SEC);
+            sleep_cancellable(Duration::from_secs(wait), cancel)?;
+            continue;
+        }
+        if status == 404 && cfg.provider == AiProvider::Custom {
+            return Err(AiError::TranscriptionUnsupported);
+        }
+        check_status(status, &text)?;
+        return parse_transcription(&text);
+    }
+    Err(AiError::RateLimited)
 }
 
 pub fn test_connection(cfg: &AppConfig) -> Result<(), AiError> {
@@ -393,11 +564,96 @@ mod tests {
                 body: "boom".into(),
             },
             AiError::BadResponse("mal".into()),
+            AiError::TranscriptionUnsupported,
+            AiError::Cancelled,
         ];
         for e in errs {
             assert!(!e.to_string().contains(&c.api_key));
             assert!(!format!("{e:?}").contains(&c.api_key));
         }
+    }
+
+    #[test]
+    fn multipart_body_layout() {
+        let audio = [0u8, 1, 2, 255, 254, b'\r', b'\n'];
+        let body = build_multipart(
+            "BOUND",
+            &[("model", "whisper-1"), ("language", "es")],
+            "file",
+            "segment.ogg",
+            "audio/ogg",
+            &audio,
+        );
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.starts_with("--BOUND\r\n"));
+        assert!(text.contains("name=\"model\"\r\n\r\nwhisper-1\r\n"));
+        assert!(text.contains("name=\"language\"\r\n\r\nes\r\n"));
+        assert!(text.contains(
+            "name=\"file\"; filename=\"segment.ogg\"\r\nContent-Type: audio/ogg\r\n\r\n"
+        ));
+        assert!(text.ends_with("\r\n--BOUND--\r\n"));
+        // Los bytes del archivo van intactos entre cabecera y cierre.
+        assert!(body.windows(audio.len()).any(|w| w == audio));
+        assert_eq!(text.matches("--BOUND\r\n").count(), 3);
+    }
+
+    #[test]
+    fn boundaries_are_valid_and_vary() {
+        let b = random_boundary();
+        assert!(!b.is_empty() && b.len() <= 70);
+        assert!(b.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    }
+
+    #[test]
+    fn transcription_response_parsing() {
+        assert_eq!(
+            parse_transcription(r#"{"text":"  ¡Pentakill! "}"#).unwrap_or_default(),
+            "¡Pentakill!"
+        );
+        assert_eq!(
+            parse_transcription(r#"{"text":""}"#).unwrap_or_default(),
+            ""
+        );
+        assert!(matches!(
+            parse_transcription("no json"),
+            Err(AiError::BadResponse(_))
+        ));
+        assert!(matches!(
+            parse_transcription(r#"{"otro":1}"#),
+            Err(AiError::BadResponse(_))
+        ));
+    }
+
+    #[test]
+    fn transcribe_validates_before_network() {
+        let cancel = AtomicBool::new(false);
+        let mut c = cfg();
+        c.api_key = " ".into();
+        assert!(matches!(
+            transcribe(&c, Path::new("x.ogg"), &cancel),
+            Err(AiError::MissingApiKey)
+        ));
+        let mut c = cfg();
+        c.transcription_model = String::new();
+        assert!(matches!(
+            transcribe(&c, Path::new("x.ogg"), &cancel),
+            Err(AiError::InvalidConfig(_))
+        ));
+        // Un archivo inexistente falla sin red y sin filtrar la key.
+        let err = transcribe(&cfg(), Path::new("no_existe_xyz.ogg"), &cancel)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(!err.is_empty() && !err.contains("sk-secreta-123"));
+    }
+
+    #[test]
+    fn cancellable_sleep_stops() {
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            sleep_cancellable(Duration::from_secs(5), &cancel),
+            Err(AiError::Cancelled)
+        ));
     }
 
     #[test]

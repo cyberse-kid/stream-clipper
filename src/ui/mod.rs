@@ -292,6 +292,7 @@ impl StreamClipperApp {
                 if matches!(
                     s,
                     Stage::Analyzing
+                        | Stage::Transcribing
                         | Stage::QueryingAi
                         | Stage::Exporting
                         | Stage::BuildingSummary

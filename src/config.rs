@@ -93,6 +93,14 @@ pub fn validate(cfg: &AppConfig) -> Result<(), String> {
     if !(1..=100).contains(&a.max_candidates) {
         return Err("El máximo de candidatos debe estar entre 1 y 100.".into());
     }
+    if cfg.transcribe {
+        if cfg.transcription_model.trim().is_empty() {
+            return Err("El modelo de transcripción no puede estar vacío.".into());
+        }
+        if !(1..=30).contains(&cfg.transcribe_max) {
+            return Err("El máximo de tramos a transcribir debe estar entre 1 y 30.".into());
+        }
+    }
     Ok(())
 }
 
@@ -176,6 +184,12 @@ mod tests {
         assert_eq!(cfg.output_format, crate::models::OutputFormat::Original);
         assert!(cfg.export_individual);
         assert!(cfg.make_summary);
+        assert!(cfg.use_gpu_encoder);
+        assert!(cfg.transcribe);
+        assert_eq!(cfg.transcription_model, "whisper-large-v3-turbo");
+        assert_eq!(cfg.transcription_language, "es");
+        assert_eq!(cfg.transcribe_max, 15);
+        assert!(cfg.transcription_keywords.contains("pentakill"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -226,6 +240,16 @@ mod tests {
         c.analysis.max_candidates = 0;
         assert!(validate(&c).is_err());
         c.analysis.max_candidates = 101;
+        assert!(validate(&c).is_err());
+        let mut c = valid();
+        c.transcription_model = " ".into();
+        assert!(validate(&c).is_err());
+        c.transcribe = false;
+        assert!(validate(&c).is_ok());
+        let mut c = valid();
+        c.transcribe_max = 0;
+        assert!(validate(&c).is_err());
+        c.transcribe_max = 31;
         assert!(validate(&c).is_err());
     }
 }

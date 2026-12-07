@@ -1,6 +1,8 @@
 //! Utilidades multimedia basadas en ffmpeg.
 
 pub mod analysis;
+pub mod audio;
+pub mod encode;
 pub mod export;
 pub mod ffmpeg;
 pub mod preview;
@@ -9,6 +11,7 @@ pub mod summary;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use thiserror::Error;
@@ -19,6 +22,19 @@ pub struct FfmpegPaths {
     pub ffprobe: PathBuf,
     /// ffplay es opcional: solo se usa para la vista previa.
     pub ffplay: Option<PathBuf>,
+}
+
+/// Contexto de una operación larga: cancelación, progreso (0..=1) y registro.
+pub struct Ctx<'a> {
+    pub cancel: &'a AtomicBool,
+    pub progress: &'a mut dyn FnMut(f32),
+    pub log: &'a mut dyn FnMut(String),
+}
+
+impl Ctx<'_> {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug, Error)]

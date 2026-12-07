@@ -39,6 +39,11 @@ impl StreamClipperApp {
         if self.config.provider != before && self.config.provider != AiProvider::Custom {
             self.config.base_url = self.config.provider.default_base_url().to_string();
             self.config.model = self.config.provider.default_model().to_string();
+            self.config.transcription_model = self
+                .config
+                .provider
+                .default_transcription_model()
+                .to_string();
         }
 
         ui.add_space(4.0);
@@ -129,7 +134,51 @@ impl StreamClipperApp {
                 "Recodificar clips (más lento, corte exacto)",
             );
         }
+        ui.checkbox(
+            &mut self.config.use_gpu_encoder,
+            "Usar GPU para codificar (más rápido)",
+        );
         ui.add(egui::Slider::new(&mut self.config.max_clips, 1..=20).text("Máx. clips"));
+
+        ui.separator();
+        ui.label(egui::RichText::new("Transcripción de voz").strong());
+        ui.checkbox(
+            &mut self.config.transcribe,
+            "Transcribir voz (detecta jugadas y mejora títulos)",
+        );
+        ui.add_enabled_ui(self.config.transcribe, |ui| {
+            ui.label("Modelo de transcripción");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.config.transcription_model)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Idioma");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.config.transcription_language)
+                        .hint_text("es")
+                        .desired_width(60.0),
+                );
+                ui.label(egui::RichText::new("(vacío = automático)").small().weak());
+            });
+            ui.add(
+                egui::Slider::new(&mut self.config.transcribe_max, 1..=30)
+                    .text("Máx. tramos a transcribir"),
+            );
+            ui.label("Palabras clave");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.config.transcription_keywords)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        ui.label(
+            egui::RichText::new(
+                "Se envía a tu proveedor solo el audio de los tramos candidatos, nunca el video.",
+            )
+            .small()
+            .weak(),
+        );
 
         egui::CollapsingHeader::new("Avanzado").show(ui, |ui| {
             let a = &mut self.config.analysis;
