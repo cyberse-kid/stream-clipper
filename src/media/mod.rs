@@ -3,6 +3,8 @@
 pub mod analysis;
 pub mod export;
 pub mod ffmpeg;
+pub mod preview;
+pub mod summary;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -15,6 +17,8 @@ use thiserror::Error;
 pub struct FfmpegPaths {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
+    /// ffplay es opcional: solo se usa para la vista previa.
+    pub ffplay: Option<PathBuf>,
 }
 
 #[derive(Debug, Error)]

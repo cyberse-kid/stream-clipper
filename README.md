@@ -25,9 +25,16 @@ target\release\stream-clipper.exe
 ## Flujo de uso
 
 1. En Ajustes, indica la URL base de la API, el modelo y tu API key.
-2. Elige el video (VOD) y la carpeta de salida.
-3. Pulsa analizar: se extrae el audio, se detectan segmentos candidatos y se consulta a la IA.
-4. Revisa las sugerencias en la lista de resultados y exporta los clips elegidos.
+2. Elige el video (VOD) en **Video de entrada** y la **Carpeta de salida**.
+3. Pulsa **Analizar video**: se extrae el audio, se detectan segmentos candidatos y se consulta a la IA.
+4. Revisa la lista (**Revisión de clips**): desmarca los clips que no quieras, edita los títulos y usa **▶ Vista previa** para ver cada tramo (requiere `ffplay`, incluido con ffmpeg).
+5. En **Exportar**, elige el **Formato**:
+   - **Original (16:9)**: para YouTube.
+   - **Vertical 9:16 – recorte al centro** / **Vertical 9:16 – fondo desenfocado**: para TikTok, Shorts y Reels. El fondo desenfocado es lo recomendado para juegos. El vertical siempre recodifica, así que tarda más.
+6. Marca **Clips sueltos** (un archivo por clip) y/o **Video resumen para YouTube** (un único video que une los clips elegidos con fundidos).
+7. Pulsa **Exportar N clips**.
+
+La aplicación **no sube nada** a redes sociales ni a YouTube: los archivos generados se suben a mano.
 
 ## Opciones
 

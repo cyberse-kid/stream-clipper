@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::{FfmpegPaths, MediaError, drain_stderr, hidden_command, join_stderr};
-use crate::models::{ClipSuggestion, ExportedClip};
+use crate::models::{ClipSuggestion, ExportOptions, ExportedClip, OutputFormat};
 
 /// Elige una ruta de salida que no exista todavía (`_2`, `_3`, ...).
-fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+pub(crate) fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let first = dir.join(format!("{stem}.{ext}"));
     if !first.exists() {
         return first;
@@ -24,13 +24,90 @@ fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     }
 }
 
+/// Ancho y alto de la salida vertical (9:16).
+const VERT_W: u32 = 1080;
+const VERT_H: u32 = 1920;
+
+/// Fragmento de `-filter_complex` que convierte `[input]` a 1080x1920 (SAR 1)
+/// y lo deja en `[output]`. `prefix` hace únicas las etiquetas internas, de
+/// modo que se puede usar varias veces en un mismo grafo. Devuelve `None`
+/// para `OutputFormat::Original`.
+///
+/// - `VerticalCrop`: recorte central 9:16 válido para cualquier aspecto
+///   (ancho = min(iw, ih*9/16), alto = min(ih, iw*16/9), pares).
+/// - `VerticalBlur`: fondo = frame cubriendo 1080x1920, reducido a 1/4, con
+///   `boxblur` y vuelto a escalar (barato); delante el frame a ancho 1080
+///   centrado con `overlay`.
+pub(crate) fn vertical_graph(
+    format: OutputFormat,
+    input: &str,
+    prefix: &str,
+    output: &str,
+) -> Option<String> {
+    let (w, h) = (VERT_W, VERT_H);
+    match format {
+        OutputFormat::Original => None,
+        OutputFormat::VerticalCrop => Some(format!(
+            "[{input}]crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(min(ih\\,iw*16/9)/2)*2,\
+                 scale={w}:{h},setsar=1[{output}]"
+        )),
+        OutputFormat::VerticalBlur => {
+            let (sw, sh) = (w / 4, h / 4);
+            Some(format!(
+                "[{input}]split=2[{prefix}a][{prefix}b];\
+                 [{prefix}a]scale={sw}:{sh}:force_original_aspect_ratio=increase,\
+                 crop={sw}:{sh},boxblur=10:2,scale={w}:{h},setsar=1[{prefix}bg];\
+                 [{prefix}b]scale={w}:-2,setsar=1[{prefix}fg];\
+                 [{prefix}bg][{prefix}fg]overlay=(W-w)/2:(H-h)/2,setsar=1[{output}]"
+            ))
+        }
+    }
+}
+
+/// Grafo completo para un único clip: `[0:v]` -> `[vout]`.
+pub(crate) fn video_filter(format: OutputFormat) -> Option<String> {
+    vertical_graph(format, "0:v", "v", "vout")
+}
+
+/// Pregunta a ffprobe qué tipos de stream tiene el archivo: `(video, audio)`.
+pub(crate) fn probe_streams(paths: &FfmpegPaths, input: &Path) -> Result<(bool, bool), MediaError> {
+    let out = hidden_command(&paths.ffprobe)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(input)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|source| MediaError::Spawn {
+            tool: "ffprobe",
+            source,
+        })?;
+    if !out.status.success() {
+        return Err(MediaError::ProcessFailed {
+            tool: "ffprobe",
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let has = |kind: &str| text.lines().any(|l| l.trim() == kind);
+    Ok((has("video"), has("audio")))
+}
+
+/// Exporta un clip. Si `opts.format.is_vertical()` se recodifica siempre.
 pub fn export_clip(
     paths: &FfmpegPaths,
     input: &Path,
     output_dir: &Path,
     index: usize,
     suggestion: &ClipSuggestion,
-    reencode: bool,
+    opts: &ExportOptions,
     cancel: &AtomicBool,
 ) -> Result<ExportedClip, MediaError> {
     if !suggestion.start_sec.is_finite() || !suggestion.end_sec.is_finite() {
@@ -46,6 +123,19 @@ pub fn export_clip(
         ));
     }
     let duration = end - start;
+    let reencode = opts.reencode || opts.format.is_vertical();
+
+    let graph = if opts.format.is_vertical() {
+        let (has_video, _) = probe_streams(paths, input)?;
+        if !has_video {
+            return Err(MediaError::InvalidMedia(
+                "El archivo no tiene video; no se puede exportar en formato vertical.".into(),
+            ));
+        }
+        video_filter(opts.format)
+    } else {
+        None
+    };
 
     std::fs::create_dir_all(output_dir)?;
     let ext = if reencode {
@@ -68,8 +158,14 @@ pub fn export_clip(
         .arg("-i")
         .arg(input)
         .arg("-t")
-        .arg(format!("{duration:.3}"))
-        .args(["-map", "0:v:0?", "-map", "0:a:0?"]);
+        .arg(format!("{duration:.3}"));
+    if let Some(g) = &graph {
+        cmd.arg("-filter_complex")
+            .arg(g)
+            .args(["-map", "[vout]", "-map", "0:a:0?"]);
+    } else {
+        cmd.args(["-map", "0:v:0?", "-map", "0:a:0?"]);
+    }
     if reencode {
         cmd.args([
             "-c:v",
@@ -181,6 +277,14 @@ pub fn sanitize_filename(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::OutputFormat;
+
+    fn opts(reencode: bool) -> ExportOptions {
+        ExportOptions {
+            reencode,
+            format: OutputFormat::Original,
+        }
+    }
 
     #[test]
     fn sanitize_basic() {
@@ -259,7 +363,8 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         for reencode in [false, true] {
-            let Ok(r) = export_clip(&paths, &src, &out_dir, 1, &sug, reencode, &cancel) else {
+            let Ok(r) = export_clip(&paths, &src, &out_dir, 1, &sug, &opts(reencode), &cancel)
+            else {
                 panic!("export failed (reencode={reencode})");
             };
             let len = std::fs::metadata(&r.path).map(|m| m.len()).unwrap_or(0);
@@ -283,7 +388,7 @@ mod tests {
         );
 
         let cancel = AtomicBool::new(true);
-        let r = export_clip(&paths, &src, &out_dir, 2, &sug, true, &cancel);
+        let r = export_clip(&paths, &src, &out_dir, 2, &sug, &opts(true), &cancel);
         assert!(matches!(r, Err(MediaError::Cancelled)));
 
         let _ = std::fs::remove_file(&src);
@@ -291,10 +396,99 @@ mod tests {
     }
 
     #[test]
+    fn video_filter_shapes() {
+        assert!(video_filter(OutputFormat::Original).is_none());
+        let c = video_filter(OutputFormat::VerticalCrop).unwrap_or_default();
+        assert!(c.starts_with(
+            "[0:v]crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(min(ih\\,iw*16/9)/2)*2,scale=1080:1920,setsar=1"
+        ));
+        assert!(c.ends_with("[vout]"));
+        let b = video_filter(OutputFormat::VerticalBlur).unwrap_or_default();
+        assert!(b.starts_with("[0:v]split=2"));
+        assert!(b.contains("boxblur"));
+        assert!(b.contains("overlay=(W-w)/2:(H-h)/2"));
+        assert!(b.ends_with("[vout]"));
+        assert!(!b.contains(' '));
+        let p = vertical_graph(OutputFormat::VerticalBlur, "3:v", "c3", "x3").unwrap_or_default();
+        assert!(p.starts_with("[3:v]split=2[c3a][c3b]"));
+        assert!(p.ends_with("[x3]"));
+    }
+
+    fn probe_size(paths: &FfmpegPaths, file: &Path) -> String {
+        hidden_command(&paths.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=s=x:p=0",
+            ])
+            .arg(file)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn integration_vertical() {
+        let Ok(paths) = crate::media::ffmpeg::resolve(None) else {
+            return;
+        };
+        let sug = ClipSuggestion {
+            start_sec: 0.0,
+            end_sec: 2.0,
+            title: "v".into(),
+            reason: String::new(),
+        };
+        for size in ["1280x720", "720x1280", "720x720"] {
+            let src =
+                std::env::temp_dir().join(format!("sc_vert_src_{}_{size}.mp4", std::process::id()));
+            let ok = hidden_command(&paths.ffmpeg)
+                .args(["-hide_banner", "-nostdin", "-v", "error", "-y"])
+                .args(["-f", "lavfi", "-i"])
+                .arg(format!("testsrc=size={size}:rate=25:duration=2"))
+                .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+                .args(["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"])
+                .args(["-shortest"])
+                .arg(&src)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                return;
+            }
+            let out_dir =
+                std::env::temp_dir().join(format!("sc_vert_out_{}_{size}", std::process::id()));
+            for format in [OutputFormat::VerticalCrop, OutputFormat::VerticalBlur] {
+                let o = ExportOptions {
+                    reencode: false,
+                    format,
+                };
+                let Ok(r) =
+                    export_clip(&paths, &src, &out_dir, 1, &sug, &o, &AtomicBool::new(false))
+                else {
+                    panic!("vertical export failed ({format:?}, {size})");
+                };
+                assert_eq!(
+                    probe_size(&paths, &r.path),
+                    "1080x1920",
+                    "{format:?} {size}"
+                );
+            }
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_dir_all(&out_dir);
+        }
+    }
+
+    #[test]
     fn invalid_times_rejected() {
         let paths = FfmpegPaths {
             ffmpeg: "x".into(),
             ffprobe: "x".into(),
+            ffplay: None,
         };
         let sug = ClipSuggestion {
             start_sec: 5.0,
@@ -308,7 +502,7 @@ mod tests {
             Path::new("."),
             1,
             &sug,
-            false,
+            &opts(false),
             &AtomicBool::new(false),
         );
         assert!(matches!(r, Err(MediaError::InvalidMedia(_))));

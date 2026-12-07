@@ -33,6 +33,16 @@ fn find_tool(tool: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
         .find(|p| p.is_file() && runs_ok(p))
 }
 
+/// ffplay es opcional: primero junto a ffmpeg y luego en el resto de `dirs`.
+fn find_ffplay(ffmpeg: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let name = exe_name("ffplay");
+    let beside = ffmpeg.parent().map(|d| d.join(&name));
+    beside
+        .into_iter()
+        .chain(dirs.iter().map(|d| d.join(&name)))
+        .find(|p| p.is_file())
+}
+
 /// Busca ffmpeg y ffprobe: primero en `custom_dir`, luego en el PATH.
 pub fn resolve(custom_dir: Option<&Path>) -> Result<FfmpegPaths, MediaError> {
     let (dirs, origin): (Vec<PathBuf>, String) = match custom_dir {
@@ -47,7 +57,14 @@ pub fn resolve(custom_dir: Option<&Path>) -> Result<FfmpegPaths, MediaError> {
     let ffmpeg = find_tool("ffmpeg", &dirs);
     let ffprobe = find_tool("ffprobe", &dirs);
     match (ffmpeg, ffprobe) {
-        (Some(ffmpeg), Some(ffprobe)) => Ok(FfmpegPaths { ffmpeg, ffprobe }),
+        (Some(ffmpeg), Some(ffprobe)) => {
+            let ffplay = find_ffplay(&ffmpeg, &dirs);
+            Ok(FfmpegPaths {
+                ffmpeg,
+                ffprobe,
+                ffplay,
+            })
+        }
         (a, b) => {
             let mut missing = Vec::new();
             if a.is_none() {

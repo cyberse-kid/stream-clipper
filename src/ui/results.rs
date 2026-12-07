@@ -6,7 +6,29 @@ use super::{StreamClipperApp, format_time, spawn_explorer};
 
 impl StreamClipperApp {
     pub(super) fn results_section(&mut self, ui: &mut egui::Ui) {
+        let mut action: Option<Result<(), String>> = None;
+        if let Some(path) = self.summary.clone() {
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(25, 55, 40))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.heading("Video resumen");
+                    ui.label(path.display().to_string());
+                    ui.horizontal(|ui| {
+                        if ui.button("Abrir").clicked() {
+                            action = Some(spawn_explorer(&[path.display().to_string()]));
+                        }
+                        if ui.button("Ver en carpeta").clicked() {
+                            action = Some(spawn_explorer(&[format!("/select,{}", path.display())]));
+                        }
+                    });
+                });
+        }
         if self.clips.is_empty() {
+            if let Some(res) = action {
+                self.report_open(res);
+            }
             return;
         }
         ui.add_space(8.0);
@@ -19,7 +41,6 @@ impl StreamClipperApp {
             }
         });
 
-        let mut action: Option<Result<(), String>> = None;
         egui::ScrollArea::horizontal()
             .id_salt("results_scroll")
             .show(ui, |ui| {

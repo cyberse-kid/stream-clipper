@@ -1,0 +1,232 @@
+//! Pantalla de revisión (elegir/editar clips) y panel de exportación.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::time::Instant;
+
+use eframe::egui;
+
+use super::{Job, StreamClipperApp, format_time};
+use crate::media::preview;
+use crate::models::{ExportRequest, OutputFormat, Stage};
+use crate::pipeline;
+
+/// Máximo de caracteres del título editable.
+pub(super) const MAX_TITLE: usize = 80;
+
+const FORMATS: [OutputFormat; 3] = [
+    OutputFormat::Original,
+    OutputFormat::VerticalCrop,
+    OutputFormat::VerticalBlur,
+];
+
+impl StreamClipperApp {
+    /// Indica si hay que mostrar la revisión.
+    fn review_visible(&self) -> bool {
+        !self.review.is_empty()
+    }
+
+    pub(super) fn review_section(&mut self, ui: &mut egui::Ui) {
+        if !self.review_visible() {
+            return;
+        }
+        ui.add_space(8.0);
+        // Mientras se exporta, la revisión queda deshabilitada.
+        let busy = self.is_running();
+        ui.add_enabled_ui(!busy, |ui| {
+            self.review_list(ui);
+            ui.add_space(8.0);
+            self.export_panel(ui);
+        });
+    }
+
+    fn review_list(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Revisión de clips");
+        let total = self.review.len();
+        let selected = self.review.iter().filter(|c| c.selected).count();
+        ui.horizontal(|ui| {
+            if ui.button("Seleccionar todos").clicked() {
+                self.review.iter_mut().for_each(|c| c.selected = true);
+            }
+            if ui.button("Ninguno").clicked() {
+                self.review.iter_mut().for_each(|c| c.selected = false);
+            }
+            ui.label(format!("{selected} de {total} seleccionados"));
+        });
+        ui.add_space(4.0);
+
+        let can_preview = self.ffmpeg_paths.as_ref().is_some_and(preview::can_preview);
+        let mut preview_idx: Option<usize> = None;
+        for (i, clip) in self.review.iter_mut().enumerate() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut clip.selected, "");
+                    ui.strong(format!("#{}", i + 1));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut clip.suggestion.title)
+                            .char_limit(MAX_TITLE)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    let s = &clip.suggestion;
+                    ui.label(format!(
+                        "{}–{}  ({})",
+                        format_time(s.start_sec),
+                        format_time(s.end_sec),
+                        format_time(s.end_sec - s.start_sec)
+                    ));
+                    let btn = ui.add_enabled(can_preview, egui::Button::new("▶ Vista previa"));
+                    let btn = if can_preview {
+                        btn
+                    } else {
+                        btn.on_disabled_hover_text("Necesita ffplay (viene con ffmpeg)")
+                    };
+                    if btn.clicked() {
+                        preview_idx = Some(i);
+                    }
+                });
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&clip.suggestion.reason).small()).wrap(),
+                );
+            });
+        }
+
+        if let Some(i) = preview_idx {
+            self.preview_error = None;
+            if let (Some(paths), Some(input), Some(clip)) =
+                (&self.ffmpeg_paths, &self.input, self.review.get(i))
+            {
+                let s = &clip.suggestion;
+                if let Err(e) =
+                    preview::play_segment(paths, input, s.start_sec, s.end_sec, &s.title)
+                {
+                    self.preview_error = Some(format!("No se pudo abrir la vista previa: {e}"));
+                }
+            }
+        }
+        if let Some(e) = &self.preview_error {
+            ui.colored_label(egui::Color32::from_rgb(230, 80, 80), format!("✖ {e}"));
+        }
+    }
+
+    fn export_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Exportar");
+        ui.horizontal(|ui| {
+            ui.label("Formato:");
+            egui::ComboBox::from_id_salt("output_format")
+                .selected_text(self.config.output_format.label())
+                .show_ui(ui, |ui| {
+                    for f in FORMATS {
+                        ui.selectable_value(&mut self.config.output_format, f, f.label());
+                    }
+                });
+        });
+        ui.label(
+            egui::RichText::new(
+                "Vertical = para Shorts/TikTok/Reels; siempre recodifica, así que es más lento. \
+                 El fondo desenfocado se recomienda para juegos.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.checkbox(&mut self.config.export_individual, "Clips sueltos");
+        ui.checkbox(&mut self.config.make_summary, "Video resumen para YouTube");
+        if self.config.output_format.is_vertical() {
+            ui.add_enabled(false, egui::Checkbox::new(&mut true, "Recodificar clips"));
+        } else {
+            ui.checkbox(
+                &mut self.config.reencode_clips,
+                "Recodificar clips (más lento, corte exacto)",
+            );
+        }
+
+        let n = self.review.iter().filter(|c| c.selected).count();
+        let blocker = if n == 0 {
+            Some("Selecciona al menos un clip.")
+        } else if !self.config.export_individual && !self.config.make_summary {
+            Some("Marca al menos una opción: clips sueltos o video resumen.")
+        } else if self.output_dir.is_none() {
+            Some("Elige una carpeta de salida.")
+        } else {
+            None
+        };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let label = format!("Exportar {n} clips");
+            let btn = egui::Button::new(egui::RichText::new(label).size(16.0));
+            if ui
+                .add_enabled(blocker.is_none(), btn.min_size(egui::vec2(180.0, 34.0)))
+                .clicked()
+            {
+                self.start_export();
+            }
+            if ui.button("Descartar").clicked() {
+                self.discard_review();
+            }
+        });
+        if let Some(why) = blocker {
+            ui.weak(why);
+        }
+    }
+
+    /// Vuelve al estado inicial descartando la revisión.
+    pub(super) fn discard_review(&mut self) {
+        self.review.clear();
+        self.clips.clear();
+        self.summary = None;
+        self.preview_error = None;
+        self.error = None;
+        self.message.clear();
+        self.stage = Stage::Idle;
+    }
+
+    fn start_export(&mut self) {
+        let (Some(input), Some(output_dir)) = (self.input.clone(), self.output_dir.clone()) else {
+            return;
+        };
+        let clips: Vec<_> = self
+            .review
+            .iter()
+            .filter(|c| c.selected)
+            .enumerate()
+            .map(|(i, c)| {
+                let mut s = c.suggestion.clone();
+                let title = s.title.trim();
+                s.title = if title.is_empty() {
+                    format!("Clip {}", i + 1)
+                } else {
+                    title.to_string()
+                };
+                s
+            })
+            .collect();
+        if clips.is_empty() {
+            return;
+        }
+        // Guarda automáticamente; un fallo solo avisa.
+        self.persist_config_quiet();
+
+        self.clips.clear();
+        self.summary = None;
+        self.error = None;
+        self.fraction = 0.0;
+        self.message = String::new();
+        self.stage = Stage::Exporting;
+        self.started_at = Some(Instant::now());
+
+        let req = ExportRequest {
+            input,
+            output_dir,
+            config: self.config.clone(),
+            clips,
+        };
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let handle = pipeline::spawn_export(req, tx, Arc::clone(&cancel));
+        self.job = Some(Job { rx, cancel, handle });
+        self.push_log("Exportación iniciada.");
+    }
+}

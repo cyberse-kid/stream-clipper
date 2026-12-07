@@ -17,6 +17,7 @@ impl StreamClipperApp {
                     ui.add_space(8.0);
                     self.run_section(ui);
                     self.error_box(ui);
+                    self.review_section(ui);
                     self.results_section(ui);
                     ui.add_space(8.0);
                     egui::CollapsingHeader::new("Registro").show(ui, |ui| {
@@ -57,6 +58,7 @@ impl StreamClipperApp {
                     if let Some(path) = dlg.pick_file() {
                         self.config.last_input_dir = path.parent().map(|p| p.to_path_buf());
                         self.input = Some(path);
+                        self.discard_review();
                         self.persist_config_quiet();
                     }
                 }
@@ -118,7 +120,12 @@ impl StreamClipperApp {
             }
         } else {
             let blocker = self.start_blocker();
-            let btn = egui::Button::new(egui::RichText::new("Generar clips").size(18.0));
+            let analyze_label = if self.review.is_empty() {
+                "Analizar video"
+            } else {
+                "Volver a analizar"
+            };
+            let btn = egui::Button::new(egui::RichText::new(analyze_label).size(18.0));
             if ui
                 .add_enabled(blocker.is_none(), btn.min_size(egui::vec2(200.0, 40.0)))
                 .clicked()
@@ -132,10 +139,15 @@ impl StreamClipperApp {
             }
             match self.stage {
                 Stage::Done => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(80, 200, 120),
-                        format!("✔ Completado. {} clips exportados.", self.clips.len()),
-                    );
+                    let mut text = format!("✔ Completado. {} clips exportados", self.clips.len());
+                    if self.summary.is_some() {
+                        text.push_str(" y video resumen");
+                    }
+                    text.push('.');
+                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), text);
+                }
+                Stage::AwaitingSelection => {
+                    ui.label("Elige y revisa los clips abajo, luego exporta.");
                 }
                 Stage::Cancelled => {
                     ui.label("Operación cancelada.");

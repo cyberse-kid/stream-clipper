@@ -166,6 +166,20 @@ mod tests {
     }
 
     #[test]
+    fn old_config_without_new_fields_uses_defaults() {
+        let dir = tmp_dir("oldcfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "max_clips = 4\nreencode_clips = true\n").unwrap();
+        let cfg = load_from(&path).unwrap();
+        assert_eq!(cfg.max_clips, 4);
+        assert_eq!(cfg.output_format, crate::models::OutputFormat::Original);
+        assert!(cfg.export_individual);
+        assert!(cfg.make_summary);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn debug_hides_key() {
         let cfg = valid();
         assert!(!format!("{cfg:?}").contains("sk-secreta-123"));

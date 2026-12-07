@@ -23,10 +23,31 @@ PASOS (solo la primera vez)
 
 PARA SACAR CLIPS
 ----------------
-1. Elige el video (VOD) que quieres analizar.
-2. Elige la carpeta donde se guardaran los clips.
-3. Pulsa "Generar clips" y espera. Al terminar, los clips estaran en
-   la carpeta de salida.
+1. En "Video de entrada" pulsa "Elegir..." y selecciona el video (VOD).
+2. En "Carpeta de salida" pulsa "Elegir..." y elige donde guardar todo.
+3. Pulsa "Analizar video" y espera. La app busca los momentos mas
+   intensos y la IA propone una lista de clips.
+4. REVISA LA LISTA (aparece en "Revision de clips"):
+   - Quita la marca de un clip para no exportarlo.
+   - Cambia el titulo escribiendo sobre el (sera el nombre del archivo).
+   - Pulsa "Vista previa" para ver ese tramo antes de decidir
+     (necesita ffplay, que viene con ffmpeg).
+5. En "Exportar" elige el "Formato":
+   - "Original (16:9)": igual que el video, ideal para YouTube.
+   - "Vertical 9:16 - recorte al centro" o "Vertical 9:16 - fondo
+     desenfocado": para TikTok, Shorts y Reels. El fondo desenfocado
+     se recomienda para videojuegos porque no corta la imagen.
+     Los verticales tardan mas en exportarse.
+6. Marca lo que quieres obtener:
+   - "Clips sueltos": un archivo por cada clip.
+   - "Video resumen para YouTube": un solo video con todos los clips
+     elegidos unidos, con fundidos entre ellos.
+   Puedes marcar las dos opciones.
+7. Pulsa "Exportar N clips" (N es la cantidad de clips marcados) y
+   espera. Al terminar, los archivos estaran en la carpeta de salida.
+
+IMPORTANTE: la app NO sube nada a redes sociales ni a YouTube. Cuando
+termine, sube tu mismo los archivos a mano donde quieras.
 
 OPCIONAL: ACCESO DIRECTO
 ------------------------

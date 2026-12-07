@@ -39,6 +39,39 @@ impl AiProvider {
     }
 }
 
+/// Formato de salida de los clips y del video resumen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OutputFormat {
+    /// Se conserva la relación de aspecto original.
+    #[default]
+    Original,
+    /// 9:16 recortando al centro.
+    VerticalCrop,
+    /// 9:16 con el video completo sobre un fondo desenfocado.
+    VerticalBlur,
+}
+
+impl OutputFormat {
+    pub fn label(&self) -> &'static str {
+        match self {
+            OutputFormat::Original => "Original (16:9)",
+            OutputFormat::VerticalCrop => "Vertical 9:16 – recorte al centro",
+            OutputFormat::VerticalBlur => "Vertical 9:16 – fondo desenfocado",
+        }
+    }
+
+    pub fn is_vertical(&self) -> bool {
+        matches!(
+            self,
+            OutputFormat::VerticalCrop | OutputFormat::VerticalBlur
+        )
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -52,6 +85,13 @@ pub struct AppConfig {
     pub reencode_clips: bool,
     pub max_clips: u32,
     pub analysis: AnalysisParams,
+    pub output_format: OutputFormat,
+    /// Exportar cada clip como archivo individual.
+    #[serde(default = "default_true")]
+    pub export_individual: bool,
+    /// Crear además un video resumen que une los clips elegidos.
+    #[serde(default = "default_true")]
+    pub make_summary: bool,
 }
 
 impl Default for AppConfig {
@@ -68,6 +108,9 @@ impl Default for AppConfig {
             reencode_clips: false,
             max_clips: 8,
             analysis: AnalysisParams::default(),
+            output_format: OutputFormat::default(),
+            export_individual: true,
+            make_summary: true,
         }
     }
 }
@@ -90,6 +133,9 @@ impl fmt::Debug for AppConfig {
             .field("reencode_clips", &self.reencode_clips)
             .field("max_clips", &self.max_clips)
             .field("analysis", &self.analysis)
+            .field("output_format", &self.output_format)
+            .field("export_individual", &self.export_individual)
+            .field("make_summary", &self.make_summary)
             .finish()
     }
 }
@@ -160,7 +206,10 @@ pub enum Stage {
     CheckingFfmpeg,
     Analyzing,
     QueryingAi,
+    /// La IA ya propuso clips; la UI espera que el usuario elija y edite.
+    AwaitingSelection,
     Exporting,
+    BuildingSummary,
     Done,
     Failed,
     Cancelled,
@@ -173,7 +222,9 @@ impl Stage {
             Stage::CheckingFfmpeg => "Comprobando ffmpeg",
             Stage::Analyzing => "Analizando audio",
             Stage::QueryingAi => "Consultando a la IA",
+            Stage::AwaitingSelection => "Elige los clips",
             Stage::Exporting => "Exportando clips",
+            Stage::BuildingSummary => "Creando video resumen",
             Stage::Done => "Completado",
             Stage::Failed => "Error",
             Stage::Cancelled => "Cancelado",
@@ -184,20 +235,50 @@ impl Stage {
 #[derive(Debug, Clone)]
 pub enum ProgressEvent {
     StageChanged(Stage),
-    Progress { fraction: f32, message: String },
+    Progress {
+        fraction: f32,
+        message: String,
+    },
     VideoDuration(f64),
     CandidatesFound(Vec<CandidateSegment>),
     SuggestionsReceived(Vec<ClipSuggestion>),
     ClipExported(ExportedClip),
+    /// Ruta del video resumen ya creado.
+    SummaryExported(PathBuf),
     Log(String),
     Finished,
     Failed(String),
     Cancelled,
 }
 
+/// Opciones de exportación de un clip.
+///
+/// Regla: si `format.is_vertical()` se recodifica siempre, sea cual sea `reencode`.
+#[derive(Debug, Clone, Copy)]
+pub struct ExportOptions {
+    pub reencode: bool,
+    pub format: OutputFormat,
+}
+
+/// Fila editable de la UI de revisión.
 #[derive(Debug, Clone)]
-pub struct JobRequest {
+pub struct ReviewClip {
+    pub suggestion: ClipSuggestion,
+    pub selected: bool,
+}
+
+/// Petición de la fase de análisis (ffmpeg + IA).
+#[derive(Debug, Clone)]
+pub struct AnalysisRequest {
+    pub input: PathBuf,
+    pub config: AppConfig,
+}
+
+/// Petición de la fase de exportación con los clips ya elegidos.
+#[derive(Debug, Clone)]
+pub struct ExportRequest {
     pub input: PathBuf,
     pub output_dir: PathBuf,
     pub config: AppConfig,
+    pub clips: Vec<ClipSuggestion>,
 }

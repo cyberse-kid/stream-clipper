@@ -118,10 +118,17 @@ impl StreamClipperApp {
         });
 
         ui.separator();
-        ui.checkbox(
-            &mut self.config.reencode_clips,
-            "Recodificar clips (más lento, corte exacto)",
-        );
+        if self.config.output_format.is_vertical() {
+            ui.add_enabled(
+                false,
+                egui::Checkbox::new(&mut true, "Recodificar clips (obligatorio en vertical)"),
+            );
+        } else {
+            ui.checkbox(
+                &mut self.config.reencode_clips,
+                "Recodificar clips (más lento, corte exacto)",
+            );
+        }
         ui.add(egui::Slider::new(&mut self.config.max_clips, 1..=20).text("Máx. clips"));
 
         egui::CollapsingHeader::new("Avanzado").show(ui, |ui| {

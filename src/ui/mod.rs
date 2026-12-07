@@ -2,6 +2,7 @@
 
 mod main_panel;
 mod results;
+mod review;
 mod settings;
 
 use std::collections::VecDeque;
@@ -15,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::models::{AppConfig, ExportedClip, JobRequest, ProgressEvent, Stage};
+use crate::media::FfmpegPaths;
+use crate::models::{AnalysisRequest, AppConfig, ExportedClip, ProgressEvent, ReviewClip, Stage};
 use crate::{ai, config, media, pipeline};
 
 const MAX_LOG_LINES: usize = 200;
@@ -52,7 +54,9 @@ pub struct StreamClipperApp {
     output_dir: Option<PathBuf>,
 
     ffmpeg_status: FfmpegStatus,
-    ffmpeg_rx: Option<Receiver<Result<(), String>>>,
+    ffmpeg_rx: Option<Receiver<Result<FfmpegPaths, String>>>,
+    /// Rutas de ffmpeg ya resueltas (para vista previa).
+    ffmpeg_paths: Option<FfmpegPaths>,
 
     conn_test: Option<ConnTest>,
     conn_rx: Option<Receiver<Result<(), String>>>,
@@ -68,6 +72,12 @@ pub struct StreamClipperApp {
     log: VecDeque<String>,
     error: Option<String>,
     started_at: Option<Instant>,
+    /// Clips propuestos por la IA, editables antes de exportar.
+    review: Vec<ReviewClip>,
+    /// Ruta del video resumen exportado.
+    summary: Option<PathBuf>,
+    /// Error de la última vista previa.
+    preview_error: Option<String>,
 }
 
 impl StreamClipperApp {
@@ -90,6 +100,7 @@ impl StreamClipperApp {
             output_dir,
             ffmpeg_status: FfmpegStatus::Checking,
             ffmpeg_rx: None,
+            ffmpeg_paths: None,
             conn_test: None,
             conn_rx: None,
             show_key: false,
@@ -103,6 +114,9 @@ impl StreamClipperApp {
             log: VecDeque::new(),
             error: None,
             started_at: None,
+            review: Vec::new(),
+            summary: None,
+            preview_error: None,
         };
         app.check_ffmpeg();
         app
@@ -124,11 +138,10 @@ impl StreamClipperApp {
         let (tx, rx) = mpsc::channel();
         let dir = self.config.ffmpeg_dir.clone();
         self.ffmpeg_status = FfmpegStatus::Checking;
+        self.ffmpeg_paths = None;
         self.ffmpeg_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = media::ffmpeg::resolve(dir.as_deref())
-                .map(|_| ())
-                .map_err(|e| e.to_string());
+            let res = media::ffmpeg::resolve(dir.as_deref()).map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
     }
@@ -171,10 +184,13 @@ impl StreamClipperApp {
     }
 
     fn start_job(&mut self) {
-        let (Some(input), Some(output_dir)) = (self.input.clone(), self.output_dir.clone()) else {
+        let (Some(input), Some(_)) = (self.input.clone(), self.output_dir.as_ref()) else {
             return;
         };
         self.clips.clear();
+        self.review.clear();
+        self.summary = None;
+        self.preview_error = None;
         self.log.clear();
         self.error = None;
         self.candidates = 0;
@@ -186,12 +202,11 @@ impl StreamClipperApp {
 
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let req = JobRequest {
+        let req = AnalysisRequest {
             input,
-            output_dir,
             config: self.config.clone(),
         };
-        let handle = pipeline::spawn_job(req, tx, Arc::clone(&cancel));
+        let handle = pipeline::spawn_analysis(req, tx, Arc::clone(&cancel));
         self.job = Some(Job { rx, cancel, handle });
         self.push_log("Trabajo iniciado.");
     }
@@ -207,7 +222,8 @@ impl StreamClipperApp {
     fn poll(&mut self) {
         if let Some(rx) = &self.ffmpeg_rx {
             match rx.try_recv() {
-                Ok(Ok(())) => {
+                Ok(Ok(paths)) => {
+                    self.ffmpeg_paths = Some(paths);
                     self.ffmpeg_status = FfmpegStatus::Ok;
                     self.ffmpeg_rx = None;
                 }
@@ -273,14 +289,21 @@ impl StreamClipperApp {
         match ev {
             ProgressEvent::StageChanged(s) => {
                 self.stage = s;
-                if matches!(s, Stage::Analyzing | Stage::QueryingAi | Stage::Exporting) {
+                if matches!(
+                    s,
+                    Stage::Analyzing
+                        | Stage::QueryingAi
+                        | Stage::Exporting
+                        | Stage::BuildingSummary
+                ) {
                     self.fraction = 0.0;
                 }
                 if s == Stage::Done {
                     self.fraction = 1.0;
                 }
                 self.push_log(format!("Etapa: {}", s.label()));
-                false
+                // El análisis cierra el canal tras esta etapa: es un final normal.
+                s == Stage::AwaitingSelection
             }
             ProgressEvent::Progress {
                 fraction, message, ..
@@ -300,11 +323,27 @@ impl StreamClipperApp {
             }
             ProgressEvent::SuggestionsReceived(s) => {
                 self.push_log(format!("La IA sugirió {} clips.", s.len()));
+                self.review = s
+                    .into_iter()
+                    .map(|mut suggestion| {
+                        suggestion.title =
+                            suggestion.title.chars().take(review::MAX_TITLE).collect();
+                        ReviewClip {
+                            suggestion,
+                            selected: true,
+                        }
+                    })
+                    .collect();
                 false
             }
             ProgressEvent::ClipExported(c) => {
                 self.push_log(format!("Clip exportado: {}", c.path.display()));
                 self.clips.push(c);
+                false
+            }
+            ProgressEvent::SummaryExported(p) => {
+                self.push_log(format!("Video resumen: {}", p.display()));
+                self.summary = Some(p);
                 false
             }
             ProgressEvent::Log(l) => {
