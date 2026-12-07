@@ -133,15 +133,42 @@ fn run_analysis(
     if req.config.transcribe {
         transcribe_candidates(&req.config, &paths, &req.input, &mut candidates, tx, cancel)?;
         check_cancel(cancel)?;
+        // La UI conserva los candidatos (ya con transcripción) por si la IA falla.
+        let _ = tx.send(ProgressEvent::CandidatesFound(candidates.clone()));
     }
 
     // 4. IA.
+    query_ai(&req.config, duration, &candidates, tx, cancel)
+}
+
+/// Fase 1 (solo IA): repite `select_clips` con candidatos ya analizados.
+pub fn spawn_ai_retry(
+    duration: f64,
+    config: crate::models::AppConfig,
+    candidates: Vec<crate::models::CandidateSegment>,
+    tx: Sender<ProgressEvent>,
+    cancel: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let res = query_ai(&config, duration, &candidates, &tx, &cancel);
+        finish(res, &tx, &cancel);
+    })
+}
+
+/// Consulta a la IA y publica las sugerencias; termina en `AwaitingSelection`.
+fn query_ai(
+    config: &crate::models::AppConfig,
+    duration: f64,
+    candidates: &[crate::models::CandidateSegment],
+    tx: &Sender<ProgressEvent>,
+    cancel: &AtomicBool,
+) -> Result<(), Exit> {
     let _ = tx.send(ProgressEvent::StageChanged(Stage::QueryingAi));
     let _ = tx.send(ProgressEvent::Progress {
         fraction: 0.0,
         message: "Consultando a la IA…".to_string(),
     });
-    let suggestions = ai::select_clips(&req.config, duration, &candidates)?;
+    let suggestions = ai::select_clips(config, duration, candidates)?;
     check_cancel(cancel)?;
     if suggestions.is_empty() {
         return Err(Exit::Failed(

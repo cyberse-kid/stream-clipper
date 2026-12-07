@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::media::FfmpegPaths;
-use crate::models::{AnalysisRequest, AppConfig, ExportedClip, ProgressEvent, ReviewClip, Stage};
+use crate::models::{
+    AnalysisRequest, AppConfig, CandidateSegment, ExportedClip, ProgressEvent, ReviewClip, Stage,
+};
 use crate::{ai, config, media, pipeline};
 
 const MAX_LOG_LINES: usize = 200;
@@ -36,6 +38,43 @@ enum ConnTest {
     Running,
     Ok,
     Failed(String),
+}
+
+/// Lista de modelos cargada desde el proveedor (botón "Cargar modelos").
+#[derive(Default)]
+struct ModelList {
+    items: Vec<String>,
+    rx: Option<Receiver<Result<Vec<String>, String>>>,
+    error: Option<String>,
+}
+
+impl ModelList {
+    fn loading(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// Recoge el resultado del hilo, si ya llegó.
+    fn poll(&mut self) {
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(items)) => {
+                self.items = items;
+                self.error = None;
+                self.rx = None;
+            }
+            Ok(Err(e)) => {
+                self.error = Some(e);
+                self.rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.error = Some("La carga de modelos falló.".to_string());
+                self.rx = None;
+            }
+        }
+    }
 }
 
 struct Job {
@@ -78,6 +117,12 @@ pub struct StreamClipperApp {
     summary: Option<PathBuf>,
     /// Error de la última vista previa.
     preview_error: Option<String>,
+    /// Candidatos (con transcripciones) del video actual, para reintentar la IA.
+    saved_candidates: Vec<CandidateSegment>,
+    /// Duración del video al que pertenecen `saved_candidates`.
+    saved_duration: f64,
+    chat_models: ModelList,
+    transcription_models: ModelList,
 }
 
 impl StreamClipperApp {
@@ -117,6 +162,10 @@ impl StreamClipperApp {
             review: Vec::new(),
             summary: None,
             preview_error: None,
+            saved_candidates: Vec::new(),
+            saved_duration: 0.0,
+            chat_models: ModelList::default(),
+            transcription_models: ModelList::default(),
         };
         app.check_ffmpeg();
         app
@@ -158,6 +207,56 @@ impl StreamClipperApp {
         });
     }
 
+    /// Carga la lista de modelos de chat o de transcripción en un hilo.
+    fn load_models(&mut self, transcription: bool) {
+        let (tx, rx) = mpsc::channel();
+        let cfg = self.config.clone();
+        let list = if transcription {
+            &mut self.transcription_models
+        } else {
+            &mut self.chat_models
+        };
+        list.error = None;
+        list.rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = if transcription {
+                ai::list_transcription_models(&cfg)
+            } else {
+                ai::list_models(&cfg)
+            };
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+    }
+
+    /// Hay candidatos guardados para repetir solo la consulta a la IA.
+    fn can_retry_ai(&self) -> bool {
+        !self.saved_candidates.is_empty() && self.input.is_some() && !self.is_running()
+    }
+
+    /// Repite solo `select_clips` con los candidatos guardados y la config actual.
+    fn retry_ai(&mut self) {
+        if !self.can_retry_ai() {
+            return;
+        }
+        self.review.clear();
+        self.error = None;
+        self.fraction = 0.0;
+        self.message = String::new();
+        self.stage = Stage::QueryingAi;
+        self.started_at = Some(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let handle = pipeline::spawn_ai_retry(
+            self.saved_duration,
+            self.config.clone(),
+            self.saved_candidates.clone(),
+            tx,
+            Arc::clone(&cancel),
+        );
+        self.job = Some(Job { rx, cancel, handle });
+        self.push_log("Reintentando con la IA…");
+    }
+
     /// Guarda la config en disco; si falla, deja un aviso.
     fn persist_config_quiet(&mut self) {
         if let Err(e) = config::save(&self.config) {
@@ -194,6 +293,8 @@ impl StreamClipperApp {
         self.log.clear();
         self.error = None;
         self.candidates = 0;
+        self.saved_candidates.clear();
+        self.saved_duration = 0.0;
         self.video_duration = None;
         self.fraction = 0.0;
         self.message = String::new();
@@ -256,6 +357,9 @@ impl StreamClipperApp {
             }
         }
 
+        self.chat_models.poll();
+        self.transcription_models.poll();
+
         let mut events = Vec::new();
         let mut disconnected = false;
         if let Some(job) = &self.job {
@@ -315,11 +419,13 @@ impl StreamClipperApp {
             }
             ProgressEvent::VideoDuration(d) => {
                 self.video_duration = Some(d);
+                self.saved_duration = d;
                 self.push_log(format!("Duración del video: {}", format_time(d)));
                 false
             }
             ProgressEvent::CandidatesFound(c) => {
                 self.candidates = c.len();
+                self.saved_candidates = c;
                 false
             }
             ProgressEvent::SuggestionsReceived(s) => {
@@ -383,7 +489,12 @@ impl eframe::App for StreamClipperApp {
         self.central_panel(ui);
 
         // Solo repintamos periódicamente mientras haya trabajo pendiente.
-        if self.is_running() || self.ffmpeg_rx.is_some() || self.conn_rx.is_some() {
+        if self.is_running()
+            || self.ffmpeg_rx.is_some()
+            || self.conn_rx.is_some()
+            || self.chat_models.loading()
+            || self.transcription_models.loading()
+        {
             ui.ctx().request_repaint_after(REPAINT_INTERVAL);
         }
     }

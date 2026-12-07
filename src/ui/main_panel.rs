@@ -59,6 +59,8 @@ impl StreamClipperApp {
                         self.config.last_input_dir = path.parent().map(|p| p.to_path_buf());
                         self.input = Some(path);
                         self.discard_review();
+                        self.saved_candidates.clear();
+                        self.saved_duration = 0.0;
                         self.persist_config_quiet();
                     }
                 }
@@ -162,6 +164,9 @@ impl StreamClipperApp {
             return;
         };
         ui.add_space(8.0);
+        // Solo si falló la etapa de IA (no hay propuestas en revisión).
+        let can_retry = self.can_retry_ai() && self.review.is_empty();
+        let mut retry = false;
         egui::Frame::new()
             .fill(egui::Color32::from_rgb(70, 20, 20))
             .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(230, 80, 80)))
@@ -175,6 +180,21 @@ impl StreamClipperApp {
                         .color(egui::Color32::from_rgb(255, 140, 140)),
                 );
                 ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(255, 200, 200)));
+                if can_retry {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "El análisis de audio se conserva: puedes cambiar el modelo en Configuración y reintentar solo la IA.",
+                        )
+                        .small(),
+                    );
+                    if ui.button("Reintentar con la IA").clicked() {
+                        retry = true;
+                    }
+                }
             });
+        if retry {
+            self.retry_ai();
+        }
     }
 }

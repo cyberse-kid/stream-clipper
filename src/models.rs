@@ -32,7 +32,7 @@ impl AiProvider {
 
     pub fn default_model(&self) -> &'static str {
         match self {
-            AiProvider::Groq => "llama-3.3-70b-versatile",
+            AiProvider::Groq => "openai/gpt-oss-120b",
             AiProvider::OpenAi => "gpt-4o-mini",
             AiProvider::Custom => "",
         }

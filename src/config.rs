@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::models::AppConfig;
+use crate::models::{AiProvider, AppConfig};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -34,7 +34,36 @@ pub fn save(cfg: &AppConfig) -> Result<(), ConfigError> {
     save_to(&config_path()?, cfg)
 }
 
+/// IDs de modelos de Groq retirados; se migran al modelo por defecto.
+const RETIRED_GROQ_MODELS: [&str; 7] = [
+    "llama-3.3-70b-versatile",
+    "llama-3.1-70b-versatile",
+    "llama3-70b-8192",
+    "llama3-8b-8192",
+    "mixtral-8x7b-32768",
+    "gemma2-9b-it",
+    "llama-3.1-8b-instant",
+];
+
+/// Sustituye un modelo retirado de Groq por el actual. Devuelve true si cambió.
+fn migrate_retired_model(cfg: &mut AppConfig) -> bool {
+    if cfg.provider == AiProvider::Groq && RETIRED_GROQ_MODELS.contains(&cfg.model.trim()) {
+        cfg.model = AiProvider::Groq.default_model().to_string();
+        return true;
+    }
+    false
+}
+
 fn load_from(path: &Path) -> Result<AppConfig, ConfigError> {
+    let mut cfg = load_raw(path)?;
+    if migrate_retired_model(&mut cfg) {
+        // Best effort: si no se puede guardar, la migración se repetirá al cargar.
+        let _ = save_to(path, &cfg);
+    }
+    Ok(cfg)
+}
+
+fn load_raw(path: &Path) -> Result<AppConfig, ConfigError> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(toml::from_str(&text)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppConfig::default()),
@@ -190,6 +219,32 @@ mod tests {
         assert_eq!(cfg.transcription_language, "es");
         assert_eq!(cfg.transcribe_max, 15);
         assert!(cfg.transcription_keywords.contains("pentakill"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retired_groq_model_is_migrated_and_saved() {
+        let dir = tmp_dir("migrate");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "provider = \"Groq\"\nmodel = \"llama-3.3-70b-versatile\"\n",
+        )
+        .unwrap();
+        let cfg = load_from(&path).unwrap();
+        assert_eq!(cfg.model, "openai/gpt-oss-120b");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("openai/gpt-oss-120b"));
+        // Un modelo vigente o de otro proveedor no se toca.
+        std::fs::write(
+            &path,
+            "provider = \"OpenAi\"\nmodel = \"llama-3.3-70b-versatile\"\n",
+        )
+        .unwrap();
+        assert_eq!(load_from(&path).unwrap().model, "llama-3.3-70b-versatile");
+        std::fs::write(&path, "model = \"qwen/qwen3.6-27b\"\n").unwrap();
+        assert_eq!(load_from(&path).unwrap().model, "qwen/qwen3.6-27b");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

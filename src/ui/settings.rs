@@ -26,6 +26,45 @@ impl StreamClipperApp {
             });
     }
 
+    /// Botón "Cargar modelos" + desplegable. Devuelve true si hay que lanzar la carga.
+    fn model_picker(&mut self, ui: &mut egui::Ui, transcription: bool) -> bool {
+        let (list, target, id) = if transcription {
+            (
+                &self.transcription_models,
+                &mut self.config.transcription_model,
+                "transcription_model_pick",
+            )
+        } else {
+            (&self.chat_models, &mut self.config.model, "model_pick")
+        };
+        let mut load = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!list.loading(), egui::Button::new("Cargar modelos"))
+                .clicked()
+            {
+                load = true;
+            }
+            if list.loading() {
+                ui.spinner();
+            }
+            if !list.items.is_empty() {
+                egui::ComboBox::from_id_salt(id)
+                    .selected_text("Elegir…")
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for item in &list.items {
+                            ui.selectable_value(target, item.clone(), item);
+                        }
+                    });
+            }
+        });
+        if let Some(e) = &list.error {
+            ui.colored_label(ERR_COLOR, format!("✖ {e}"));
+        }
+        load
+    }
+
     fn settings_contents(&mut self, ui: &mut egui::Ui) {
         ui.label("Proveedor de IA");
         let before = self.config.provider;
@@ -51,6 +90,9 @@ impl StreamClipperApp {
         ui.add(egui::TextEdit::singleline(&mut self.config.base_url).desired_width(f32::INFINITY));
         ui.label("Modelo");
         ui.add(egui::TextEdit::singleline(&mut self.config.model).desired_width(f32::INFINITY));
+        if self.model_picker(ui, false) {
+            self.load_models(false);
+        }
 
         ui.label("API key");
         ui.add(
@@ -152,6 +194,9 @@ impl StreamClipperApp {
                 egui::TextEdit::singleline(&mut self.config.transcription_model)
                     .desired_width(f32::INFINITY),
             );
+            if self.model_picker(ui, true) {
+                self.load_models(true);
+            }
             ui.horizontal(|ui| {
                 ui.label("Idioma");
                 ui.add(

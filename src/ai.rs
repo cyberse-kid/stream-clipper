@@ -28,8 +28,104 @@ pub enum AiError {
     BadResponse(String),
     #[error("Tu proveedor no ofrece transcripción")]
     TranscriptionUnsupported,
+    #[error(
+        "El modelo «{model}» no existe o ya no está disponible en tu proveedor. Elige otro en Configuración → Modelo{}",
+        suggestions_suffix(.available)
+    )]
+    ModelNotFound {
+        model: String,
+        available: Vec<String>,
+    },
     #[error("operación cancelada")]
     Cancelled,
+}
+
+/// Sufijo " (p. ej.: a, b, c)" o cadena vacía si no hay modelos conocidos.
+fn suggestions_suffix(available: &[String]) -> String {
+    if available.is_empty() {
+        String::new()
+    } else {
+        format!(" (p. ej.: {})", available.join(", "))
+    }
+}
+
+/// Máximo de modelos alternativos que se incluyen en `ModelNotFound`.
+const MAX_SUGGESTED_MODELS: usize = 8;
+
+/// Indica si la respuesta de error significa "modelo inexistente".
+fn is_model_not_found(status: u16, body: &str) -> bool {
+    matches!(status, 400 | 404)
+        && (body.contains("model_not_found") || body.contains("does not exist"))
+}
+
+/// Filtra ids que no sirven para chat (transcripción, voz, moderación) y ordena.
+fn filter_chat_models(mut ids: Vec<String>) -> Vec<String> {
+    const EXCLUDED: [&str; 6] = [
+        "whisper",
+        "tts",
+        "guard",
+        "prompt-guard",
+        "orpheus",
+        "playai",
+    ];
+    ids.retain(|id| {
+        let l = id.to_lowercase();
+        !EXCLUDED.iter().any(|x| l.contains(x))
+    });
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Extrae `data[].id` de la respuesta de `GET /models`.
+fn parse_model_ids(body: &str) -> Result<Vec<String>, AiError> {
+    let v: Value = serde_json::from_str(body)
+        .map_err(|_| AiError::BadResponse("la lista de modelos no es JSON".into()))?;
+    let data = v
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AiError::BadResponse("la lista de modelos no contiene \"data\"".into()))?;
+    Ok(data
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect())
+}
+
+fn fetch_model_ids(cfg: &AppConfig) -> Result<Vec<String>, AiError> {
+    let key = cfg.api_key.trim();
+    if key.is_empty() {
+        return Err(AiError::MissingApiKey);
+    }
+    if cfg.base_url.trim().is_empty() {
+        return Err(AiError::InvalidConfig("falta la URL base".into()));
+    }
+    let url = format!("{}/models", base(cfg));
+    let mut resp = agent()
+        .get(&url)
+        .header("Authorization", format!("Bearer {key}"))
+        .call()
+        .map_err(map_transport)?;
+    let status = resp.status().as_u16();
+    let text = resp.body_mut().read_to_string().map_err(map_transport)?;
+    check_status(status, &text)?;
+    parse_model_ids(&text)
+}
+
+/// Lista los modelos de chat del proveedor (GET `{base}/models`), ordenados.
+pub fn list_models(cfg: &AppConfig) -> Result<Vec<String>, AiError> {
+    fetch_model_ids(cfg).map(filter_chat_models)
+}
+
+/// Lista los modelos de transcripción (los que contienen "whisper"), ordenados.
+pub fn list_transcription_models(cfg: &AppConfig) -> Result<Vec<String>, AiError> {
+    let mut ids: Vec<String> = fetch_model_ids(cfg)?
+        .into_iter()
+        .filter(|id| id.to_lowercase().contains("whisper"))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
 }
 
 const SYSTEM_PROMPT: &str = "Eres un editor de clips para streamers que están empezando. \
@@ -164,27 +260,53 @@ pub fn select_clips(
         ],
     });
 
+    // Los modelos gpt-oss razonan; con esfuerzo bajo responden más rápido y barato.
+    if cfg.model.trim().starts_with("openai/gpt-oss")
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("reasoning_effort".into(), json!("low"));
+    }
+
     let url = format!("{}/chat/completions", base(cfg));
     let agent = agent();
     let (mut status, mut text) = post_json(&agent, &url, key, &body)?;
     if status == 400
-        && text.contains("response_format")
+        && !is_model_not_found(status, &text)
+        && (text.contains("response_format") || text.to_lowercase().contains("json"))
         && let Some(obj) = body.as_object_mut()
     {
         obj.remove("response_format");
         (status, text) = post_json(&agent, &url, key, &body)?;
     }
+    if is_model_not_found(status, &text) {
+        let mut available = list_models(cfg).unwrap_or_default();
+        available.truncate(MAX_SUGGESTED_MODELS);
+        return Err(AiError::ModelNotFound {
+            model: cfg.model.trim().to_string(),
+            available,
+        });
+    }
     check_status(status, &text)?;
 
     let v: Value = serde_json::from_str(&text)
         .map_err(|_| AiError::BadResponse("la respuesta de la API no es JSON".into()))?;
+    parse_chat_content(&v).and_then(|content| parse_suggestions(content, video_duration_sec, cfg))
+}
+
+/// Toma solo `choices[0].message.content` (ignora `reasoning` y similares).
+fn parse_chat_content(v: &Value) -> Result<&str, AiError> {
     let content = v
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .ok_or_else(|| {
             AiError::BadResponse("la respuesta no contiene choices[0].message.content".into())
         })?;
-    parse_suggestions(content, video_duration_sec, cfg)
+    if content.trim().is_empty() {
+        return Err(AiError::BadResponse(
+            "el modelo devolvió una respuesta vacía; prueba con otro modelo".into(),
+        ));
+    }
+    Ok(content)
 }
 
 /// Cuerpo `multipart/form-data`: campos de texto y un archivo (el último).
@@ -565,6 +687,10 @@ mod tests {
             },
             AiError::BadResponse("mal".into()),
             AiError::TranscriptionUnsupported,
+            AiError::ModelNotFound {
+                model: "m".into(),
+                available: vec!["a".into()],
+            },
             AiError::Cancelled,
         ];
         for e in errs {
@@ -653,6 +779,67 @@ mod tests {
         assert!(matches!(
             sleep_cancellable(Duration::from_secs(5), &cancel),
             Err(AiError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn model_not_found_detection() {
+        let body = r#"{"error":{"message":"The model `x` does not exist or you do not have access to it.","code":"model_not_found"}}"#;
+        assert!(is_model_not_found(404, body));
+        assert!(is_model_not_found(400, body));
+        assert!(!is_model_not_found(500, body));
+        assert!(!is_model_not_found(404, "not found"));
+    }
+
+    #[test]
+    fn model_not_found_display() {
+        let e = AiError::ModelNotFound {
+            model: "viejo".into(),
+            available: vec!["a".into(), "b".into(), "c".into()],
+        };
+        assert_eq!(
+            e.to_string(),
+            "El modelo «viejo» no existe o ya no está disponible en tu proveedor. Elige otro en Configuración → Modelo (p. ej.: a, b, c)"
+        );
+        let e = AiError::ModelNotFound {
+            model: "viejo".into(),
+            available: vec![],
+        };
+        assert!(e.to_string().ends_with("Configuración → Modelo"));
+    }
+
+    #[test]
+    fn models_parsing_and_filtering() {
+        let body = r#"{"object":"list","data":[{"id":"whisper-large-v3"},{"id":"openai/gpt-oss-120b"},{"id":"meta-llama/llama-prompt-guard-2-22m"},{"id":"canopylabs/orpheus-v1-english"},{"id":"playai-tts"},{"id":"qwen/qwen3.6-27b"},{"id":"openai/gpt-oss-120b"}]}"#;
+        let ids = parse_model_ids(body).unwrap();
+        assert_eq!(ids.len(), 7);
+        assert_eq!(
+            filter_chat_models(ids),
+            ["openai/gpt-oss-120b", "qwen/qwen3.6-27b"]
+        );
+        assert!(parse_model_ids("no json").is_err());
+        assert!(parse_model_ids(r#"{"x":1}"#).is_err());
+    }
+
+    #[test]
+    fn chat_content_ignores_reasoning_and_rejects_empty() {
+        let v: Value = serde_json::from_str(
+            r#"{"choices":[{"message":{"reasoning":"pienso...","content":"{\"clips\":[]}"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_chat_content(&v).unwrap(), "{\"clips\":[]}");
+        let v: Value = serde_json::from_str(
+            r#"{"choices":[{"message":{"reasoning":"solo razono","content":""}}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_chat_content(&v),
+            Err(AiError::BadResponse(_))
+        ));
+        let v: Value = serde_json::from_str(r#"{"choices":[{"message":{}}]}"#).unwrap();
+        assert!(matches!(
+            parse_chat_content(&v),
+            Err(AiError::BadResponse(_))
         ));
     }
 
