@@ -1,0 +1,45 @@
+STREAM CLIPPER - COMO USARLO
+============================
+
+Esta aplicacion saca los mejores momentos (clips) de un video de stream.
+
+PASOS (solo la primera vez)
+---------------------------
+1. En GitHub, pulsa el boton verde "Code" y luego "Download ZIP".
+2. Busca el ZIP descargado, clic derecho -> "Extraer todo..." y extraelo.
+   IMPORTANTE: no abras el programa desde dentro del ZIP. Primero extraelo.
+3. Abre la carpeta extraida y haz doble clic en "Instalar-ffmpeg.bat".
+   Espera a que termine y pulsa una tecla. Solo se hace una vez.
+   (Si dice que ffmpeg ya esta instalado, no hay que hacer nada mas.)
+4. Haz doble clic en "StreamClipper.exe".
+   Si Windows muestra "Windows protegio su PC" (SmartScreen), es normal,
+   porque el programa no esta firmado. Pulsa "Mas informacion" y despues
+   "Ejecutar de todas formas".
+5. Consigue una API key gratis de Groq:
+   - Entra en https://console.groq.com/keys e inicia sesion.
+   - Pulsa "Create API Key", ponle un nombre y copia la clave.
+   - En la app, pega la clave en el campo de API key y pulsa
+     "Guardar configuracion".
+
+PARA SACAR CLIPS
+----------------
+1. Elige el video (VOD) que quieres analizar.
+2. Elige la carpeta donde se guardaran los clips.
+3. Pulsa "Generar clips" y espera. Al terminar, los clips estaran en
+   la carpeta de salida.
+
+OPCIONAL: ACCESO DIRECTO
+------------------------
+Clic derecho sobre StreamClipper.exe -> "Enviar a" -> "Escritorio
+(crear acceso directo)".
+
+PROBLEMAS FRECUENTES
+--------------------
+- "ffmpeg no encontrado": cierra la app y vuelvela a abrir (necesita
+  reiniciarse despues de instalar ffmpeg). Si sigue igual, ejecuta de nuevo
+  Instalar-ffmpeg.bat. Como alternativa, descarga ffmpeg de
+  https://www.gyan.dev/ffmpeg/builds/ , descomprimelo y en la app escribe
+  la carpeta "bin" en "Carpeta de ffmpeg".
+- Error de API key: revisa que pegaste la clave completa, sin espacios,
+  y que pulsaste "Guardar configuracion".
+- No se detectan momentos: abre la seccion "Avanzado" y baja el umbral.

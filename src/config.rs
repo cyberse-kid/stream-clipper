@@ -1,0 +1,217 @@
+//! Carga, guardado y validación de la configuración (TOML).
+
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+use crate::models::AppConfig;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("no se pudo determinar la carpeta de configuración del usuario")]
+    NoConfigDir,
+    #[error("error de E/S en la configuración: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("el archivo de configuración no es válido: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("no se pudo serializar la configuración: {0}")]
+    Serialize(#[from] toml::ser::Error),
+}
+
+/// Ruta del archivo de configuración (en %APPDATA% en Windows).
+pub fn config_path() -> Result<PathBuf, ConfigError> {
+    let dirs =
+        directories::ProjectDirs::from("", "", "StreamClipper").ok_or(ConfigError::NoConfigDir)?;
+    Ok(dirs.config_dir().join("config.toml"))
+}
+
+/// Carga la configuración; devuelve `AppConfig::default()` si el archivo no existe.
+pub fn load() -> Result<AppConfig, ConfigError> {
+    load_from(&config_path()?)
+}
+
+pub fn save(cfg: &AppConfig) -> Result<(), ConfigError> {
+    save_to(&config_path()?, cfg)
+}
+
+fn load_from(path: &Path) -> Result<AppConfig, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(toml::from_str(&text)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppConfig::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn save_to(path: &Path, cfg: &AppConfig) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = toml::to_string_pretty(cfg)?;
+    let tmp = path.with_file_name("config.toml.tmp");
+    std::fs::write(&tmp, text)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Validación para la UI: `Err(mensaje)` legible para el usuario.
+pub fn validate(cfg: &AppConfig) -> Result<(), String> {
+    if cfg.api_key.trim().is_empty() {
+        return Err("La API key no puede estar vacía.".into());
+    }
+    let url = cfg.base_url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("La URL base debe empezar por http:// o https://.".into());
+    }
+    if cfg.model.trim().is_empty() {
+        return Err("El modelo no puede estar vacío.".into());
+    }
+    if !(1..=30).contains(&cfg.max_clips) {
+        return Err("El máximo de clips debe estar entre 1 y 30.".into());
+    }
+    let a = &cfg.analysis;
+    if !(a.window_sec.is_finite() && a.window_sec > 0.0 && a.window_sec <= 5.0) {
+        return Err("La ventana de análisis debe ser mayor que 0 y como máximo 5 s.".into());
+    }
+    if !(4000..=48000).contains(&a.sample_rate) {
+        return Err("La frecuencia de muestreo debe estar entre 4000 y 48000 Hz.".into());
+    }
+    if !(a.threshold_db.is_finite() && a.threshold_db > 0.0) {
+        return Err("El umbral (dB) debe ser mayor que 0.".into());
+    }
+    if !(a.min_clip_sec.is_finite() && a.min_clip_sec >= 3.0) {
+        return Err("La duración mínima del clip debe ser de al menos 3 s.".into());
+    }
+    if !(a.max_clip_sec.is_finite() && a.max_clip_sec >= a.min_clip_sec) {
+        return Err("La duración máxima del clip no puede ser menor que la mínima.".into());
+    }
+    if a.max_clip_sec > 300.0 {
+        return Err("La duración máxima del clip no puede superar 300 s.".into());
+    }
+    if !(1..=100).contains(&a.max_candidates) {
+        return Err("El máximo de candidatos debe estar entre 1 y 100.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid() -> AppConfig {
+        AppConfig {
+            api_key: "sk-secreta-123".into(),
+            ..AppConfig::default()
+        }
+    }
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("stream-clipper-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn roundtrip() {
+        let dir = tmp_dir("roundtrip");
+        let path = dir.join("sub").join("config.toml");
+        let mut cfg = valid();
+        cfg.max_clips = 5;
+        cfg.last_output_dir = Some(PathBuf::from("C:/salida"));
+        save_to(&path, &cfg).unwrap();
+        assert!(!dir.join("sub").join("config.toml.tmp").exists());
+        let back = load_from(&path).unwrap();
+        assert_eq!(back.api_key, cfg.api_key);
+        assert_eq!(back.max_clips, 5);
+        assert_eq!(back.last_output_dir, cfg.last_output_dir);
+        assert_eq!(back.analysis, cfg.analysis);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_gives_default() {
+        let dir = tmp_dir("missing");
+        let cfg = load_from(&dir.join("nada.toml")).unwrap();
+        assert_eq!(cfg.max_clips, AppConfig::default().max_clips);
+    }
+
+    #[test]
+    fn invalid_toml_is_parse_error() {
+        let dir = tmp_dir("invalid");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "max_clips = [[[").unwrap();
+        assert!(matches!(load_from(&path), Err(ConfigError::Parse(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_file_uses_defaults() {
+        let dir = tmp_dir("partial");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "max_clips = 3
+",
+        )
+        .unwrap();
+        let cfg = load_from(&path).unwrap();
+        assert_eq!(cfg.max_clips, 3);
+        assert_eq!(cfg.model, AppConfig::default().model);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_hides_key() {
+        let cfg = valid();
+        assert!(!format!("{cfg:?}").contains("sk-secreta-123"));
+    }
+
+    #[test]
+    fn validate_ok_and_errors() {
+        assert!(validate(&valid()).is_ok());
+        let mut c = valid();
+        c.api_key = "   ".into();
+        assert!(validate(&c).is_err());
+        let mut c = valid();
+        c.base_url = "ftp://x".into();
+        assert!(validate(&c).is_err());
+        let mut c = valid();
+        c.model = " ".into();
+        assert!(validate(&c).is_err());
+        let mut c = valid();
+        c.max_clips = 0;
+        assert!(validate(&c).is_err());
+        c.max_clips = 31;
+        assert!(validate(&c).is_err());
+        let mut c = valid();
+        c.analysis.window_sec = 0.0;
+        assert!(validate(&c).is_err());
+        c.analysis.window_sec = 6.0;
+        assert!(validate(&c).is_err());
+        let mut c = valid();
+        c.analysis.sample_rate = 100;
+        assert!(validate(&c).is_err());
+        let mut c = valid();
+        c.analysis.threshold_db = 0.0;
+        assert!(validate(&c).is_err());
+        let mut c = valid();
+        c.analysis.min_clip_sec = 2.0;
+        assert!(validate(&c).is_err());
+        let mut c = valid();
+        c.analysis.min_clip_sec = 70.0;
+        assert!(validate(&c).is_err());
+        let mut c = valid();
+        c.analysis.max_clip_sec = 301.0;
+        assert!(validate(&c).is_err());
+        let mut c = valid();
+        c.analysis.max_candidates = 0;
+        assert!(validate(&c).is_err());
+        c.analysis.max_candidates = 101;
+        assert!(validate(&c).is_err());
+    }
+}

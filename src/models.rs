@@ -1,0 +1,203 @@
+//! Contratos compartidos entre módulos.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AiProvider {
+    #[default]
+    Groq,
+    OpenAi,
+    Custom,
+}
+
+impl AiProvider {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AiProvider::Groq => "Groq",
+            AiProvider::OpenAi => "OpenAI",
+            AiProvider::Custom => "Personalizado",
+        }
+    }
+
+    pub fn default_base_url(&self) -> &'static str {
+        match self {
+            AiProvider::Groq => "https://api.groq.com/openai/v1",
+            AiProvider::OpenAi => "https://api.openai.com/v1",
+            AiProvider::Custom => "",
+        }
+    }
+
+    pub fn default_model(&self) -> &'static str {
+        match self {
+            AiProvider::Groq => "llama-3.3-70b-versatile",
+            AiProvider::OpenAi => "gpt-4o-mini",
+            AiProvider::Custom => "",
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub provider: AiProvider,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub ffmpeg_dir: Option<PathBuf>,
+    pub last_input_dir: Option<PathBuf>,
+    pub last_output_dir: Option<PathBuf>,
+    pub reencode_clips: bool,
+    pub max_clips: u32,
+    pub analysis: AnalysisParams,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let provider = AiProvider::Groq;
+        Self {
+            provider,
+            base_url: provider.default_base_url().to_string(),
+            model: provider.default_model().to_string(),
+            api_key: String::new(),
+            ffmpeg_dir: None,
+            last_input_dir: None,
+            last_output_dir: None,
+            reencode_clips: false,
+            max_clips: 8,
+            analysis: AnalysisParams::default(),
+        }
+    }
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key = if self.api_key.is_empty() {
+            "<vacía>"
+        } else {
+            "***"
+        };
+        f.debug_struct("AppConfig")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &key)
+            .field("ffmpeg_dir", &self.ffmpeg_dir)
+            .field("last_input_dir", &self.last_input_dir)
+            .field("last_output_dir", &self.last_output_dir)
+            .field("reencode_clips", &self.reencode_clips)
+            .field("max_clips", &self.max_clips)
+            .field("analysis", &self.analysis)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalysisParams {
+    pub window_sec: f64,
+    pub sample_rate: u32,
+    pub baseline_sec: f64,
+    pub threshold_db: f32,
+    pub merge_gap_sec: f64,
+    pub pre_roll_sec: f64,
+    pub post_roll_sec: f64,
+    pub min_clip_sec: f64,
+    pub max_clip_sec: f64,
+    pub max_candidates: usize,
+}
+
+impl Default for AnalysisParams {
+    fn default() -> Self {
+        Self {
+            window_sec: 0.5,
+            sample_rate: 8000,
+            baseline_sec: 60.0,
+            threshold_db: 6.0,
+            merge_gap_sec: 4.0,
+            pre_roll_sec: 8.0,
+            post_roll_sec: 6.0,
+            min_clip_sec: 15.0,
+            max_clip_sec: 60.0,
+            max_candidates: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateSegment {
+    pub id: u32,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+    pub peak_db: f32,
+    pub mean_db: f32,
+    pub baseline_db: f32,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipSuggestion {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub title: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportedClip {
+    pub index: usize,
+    pub suggestion: ClipSuggestion,
+    pub path: PathBuf,
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Stage {
+    Idle,
+    CheckingFfmpeg,
+    Analyzing,
+    QueryingAi,
+    Exporting,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl Stage {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Stage::Idle => "En espera",
+            Stage::CheckingFfmpeg => "Comprobando ffmpeg",
+            Stage::Analyzing => "Analizando audio",
+            Stage::QueryingAi => "Consultando a la IA",
+            Stage::Exporting => "Exportando clips",
+            Stage::Done => "Completado",
+            Stage::Failed => "Error",
+            Stage::Cancelled => "Cancelado",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ProgressEvent {
+    StageChanged(Stage),
+    Progress { fraction: f32, message: String },
+    VideoDuration(f64),
+    CandidatesFound(Vec<CandidateSegment>),
+    SuggestionsReceived(Vec<ClipSuggestion>),
+    ClipExported(ExportedClip),
+    Log(String),
+    Finished,
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobRequest {
+    pub input: PathBuf,
+    pub output_dir: PathBuf,
+    pub config: AppConfig,
+}
