@@ -650,6 +650,8 @@ pub struct ReviewClip {
 pub struct AnalysisRequest {
     pub input: PathBuf,
     pub config: AppConfig,
+    /// Reutilizar el análisis guardado de este video si es válido.
+    pub use_cache: bool,
 }
 
 /// Petición de la fase de exportación con los clips ya elegidos.
@@ -661,6 +663,8 @@ pub struct ExportRequest {
     pub clips: Vec<ClipSuggestion>,
     /// Diseño por clip (misma longitud que `clips`); `None` = usar el global.
     pub layouts: Vec<Option<PortraitLayout>>,
+    /// Se suma al número de clip del nombre de archivo (0 en la exportación normal).
+    pub number_offset: usize,
 }
 
 #[cfg(test)]

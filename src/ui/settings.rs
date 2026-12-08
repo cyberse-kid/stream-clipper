@@ -283,6 +283,15 @@ impl StreamClipperApp {
                     .map(|()| "Configuración guardada.".to_string()),
             );
         }
+        if ui
+            .button("Borrar análisis guardados")
+            .on_hover_text("Elimina el resultado guardado de los videos ya analizados.")
+            .clicked()
+        {
+            let n = crate::cache::clear_all();
+            self.refresh_cache_info();
+            self.save_result = Some(Ok(format!("Análisis guardados borrados ({n}).")));
+        }
         match &self.save_result {
             Some(Ok(m)) => {
                 ui.colored_label(OK_COLOR, format!("✔ {m}"));

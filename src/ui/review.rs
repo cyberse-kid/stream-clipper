@@ -8,7 +8,8 @@ use std::time::Instant;
 use eframe::egui;
 
 use super::layout_editor::Target;
-use super::{Job, StreamClipperApp, format_time};
+use super::quick_export::QuickResult;
+use super::{Job, StreamClipperApp, format_time, spawn_explorer};
 use crate::media::preview;
 use crate::models::{ExportRequest, OutputFormat, Stage};
 use crate::pipeline;
@@ -69,6 +70,15 @@ impl StreamClipperApp {
         let mut design_idx: Option<usize> = None;
         let show_design = self.layout_editor_applies();
         let can_design = self.input.is_some() && self.ffmpeg_paths.is_some();
+        let quick_running = self
+            .quick
+            .job
+            .as_ref()
+            .map(|j| (j.idx, j.started.elapsed()));
+        let can_quick = can_design && self.output_dir.is_some() && quick_running.is_none();
+        let mut quick_start: Option<usize> = None;
+        let mut quick_cancel = false;
+        let mut open_action: Option<Result<(), String>> = None;
         for (i, clip) in self.review.iter_mut().enumerate() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -122,10 +132,55 @@ impl StreamClipperApp {
                         }
                     }
                 });
+                ui.horizontal(|ui| {
+                    let btn = ui
+                        .add_enabled(can_quick, egui::Button::new("📱 Exportar vertical"))
+                        .on_hover_text(
+                            "Exporta solo este clip en vertical ahora mismo (usa su diseño                              propio si lo tiene). No cambia la selección ni el video resumen.",
+                        );
+                    if btn.clicked() {
+                        quick_start = Some(i);
+                    }
+                    match (quick_running, self.quick.results.get(&i)) {
+                        (Some((idx, el)), _) if idx == i => {
+                            ui.spinner();
+                            ui.label(format!("Exportando… {} s", el.as_secs()));
+                            if ui.small_button("Cancelar").clicked() {
+                                quick_cancel = true;
+                            }
+                        }
+                        (_, Some(QuickResult::Done(path))) => {
+                            ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "✓ Exportado");
+                            if ui.small_button("Abrir").clicked() {
+                                open_action = Some(spawn_explorer(&[path.display().to_string()]));
+                            }
+                            if ui.small_button("Carpeta").clicked() {
+                                open_action = Some(spawn_explorer(&[format!(
+                                    "/select,{}",
+                                    path.display()
+                                )]));
+                            }
+                        }
+                        (_, Some(QuickResult::Failed(e))) => {
+                            ui.colored_label(egui::Color32::from_rgb(230, 80, 80), format!("✖ {e}"));
+                        }
+                        _ => {}
+                    }
+                });
                 ui.add(
                     egui::Label::new(egui::RichText::new(&clip.suggestion.reason).small()).wrap(),
                 );
             });
+        }
+
+        if quick_cancel {
+            self.cancel_quick_export();
+        }
+        if let Some(i) = quick_start {
+            self.start_quick_export(i);
+        }
+        if let Some(Err(e)) = open_action {
+            self.notice = Some(e);
         }
 
         if let Some(i) = design_idx {
@@ -209,6 +264,8 @@ impl StreamClipperApp {
             Some("Marca al menos una opción: clips sueltos o video resumen.")
         } else if self.output_dir.is_none() {
             Some("Elige una carpeta de salida.")
+        } else if self.quick_export_busy() {
+            Some("Espera a que termine la exportación vertical rápida.")
         } else {
             None
         };
@@ -234,6 +291,7 @@ impl StreamClipperApp {
     /// Vuelve al estado inicial descartando la revisión.
     pub(super) fn discard_review(&mut self) {
         self.review.clear();
+        self.reset_quick_export();
         self.clips.clear();
         self.summary = None;
         self.preview_error = None;
@@ -288,6 +346,7 @@ impl StreamClipperApp {
             config: self.config.clone(),
             clips,
             layouts,
+            number_offset: 0,
         };
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));

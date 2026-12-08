@@ -13,6 +13,7 @@ toml = "1.2"
 directories = "6"
 rfd = { version = "0.18", default-features = false }
 thiserror = "2"
+cpal = "0.18.2"
 
 [build-dependencies]
 winresource = "0.1"

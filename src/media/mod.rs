@@ -10,6 +10,7 @@ pub mod lol;
 pub mod ocr;
 pub mod player;
 pub mod preview;
+pub mod sound;
 pub mod summary;
 
 use std::io::Read;

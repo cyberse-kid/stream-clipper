@@ -7,6 +7,7 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
 use crate::ai;
+use crate::cache;
 use crate::media::{Ctx, MediaError, analysis, export, ffmpeg, lol, summary};
 use crate::models::{
     AnalysisRequest, ExportOptions, ExportRequest, OutputFormat, PortraitLayout, ProgressEvent,
@@ -92,6 +93,36 @@ fn run_analysis(
     tx: &Sender<ProgressEvent>,
     cancel: &AtomicBool,
 ) -> Result<(), Exit> {
+    // 0. Análisis guardado de este mismo video.
+    if req.use_cache
+        && let Some(entry) = cache::lookup(&req.input)
+        && entry.detection_fp == cache::detection_fingerprint(&req.config)
+        && !entry.candidates.is_empty()
+    {
+        let _ = tx.send(ProgressEvent::VideoDuration(entry.duration_sec));
+        let _ = tx.send(ProgressEvent::CandidatesFound(entry.candidates.clone()));
+        let date = cache::format_date(entry.saved_at);
+        if entry.ai_fp == cache::ai_fingerprint(&req.config) && !entry.suggestions.is_empty() {
+            let _ = tx.send(ProgressEvent::Log(format!(
+                "Usando análisis guardado del {date}"
+            )));
+            let _ = tx.send(ProgressEvent::SuggestionsReceived(entry.suggestions));
+            let _ = tx.send(ProgressEvent::StageChanged(Stage::AwaitingSelection));
+            return Ok(());
+        }
+        let _ = tx.send(ProgressEvent::Log(format!(
+            "Usando candidatos guardados del {date}; solo se consulta de nuevo a la IA."
+        )));
+        return query_ai(
+            &req.config,
+            entry.duration_sec,
+            &entry.candidates,
+            Some(&req.input),
+            tx,
+            cancel,
+        );
+    }
+
     // 1. ffmpeg y duración.
     let _ = tx.send(ProgressEvent::StageChanged(Stage::CheckingFfmpeg));
     let paths = ffmpeg::resolve(req.config.ffmpeg_dir.as_deref())?;
@@ -147,7 +178,14 @@ fn run_analysis(
     }
 
     // 4. IA.
-    query_ai(&req.config, duration, &candidates, tx, cancel)
+    query_ai(
+        &req.config,
+        duration,
+        &candidates,
+        Some(&req.input),
+        tx,
+        cancel,
+    )
 }
 
 /// Detecta kills y muertes y las funde con los candidatos de audio. Solo la
@@ -223,20 +261,55 @@ pub fn spawn_ai_retry(
     duration: f64,
     config: crate::models::AppConfig,
     candidates: Vec<crate::models::CandidateSegment>,
+    input: Option<std::path::PathBuf>,
     tx: Sender<ProgressEvent>,
     cancel: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let res = query_ai(&config, duration, &candidates, &tx, &cancel);
+        let res = query_ai(
+            &config,
+            duration,
+            &candidates,
+            input.as_deref(),
+            &tx,
+            &cancel,
+        );
         finish(res, &tx, &cancel);
     })
 }
 
+/// Guarda el análisis en la caché; los fallos solo se anotan en el registro.
+fn save_cache(
+    input: Option<&std::path::Path>,
+    config: &crate::models::AppConfig,
+    duration: f64,
+    candidates: &[crate::models::CandidateSegment],
+    suggestions: &[crate::models::ClipSuggestion],
+    tx: &Sender<ProgressEvent>,
+) {
+    let Some(input) = input else {
+        return;
+    };
+    let data = cache::SaveData {
+        duration_sec: duration,
+        candidates,
+        suggestions,
+        config,
+    };
+    if let Err(e) = cache::save(input, &data) {
+        let _ = tx.send(ProgressEvent::Log(format!(
+            "No se pudo guardar el análisis: {e}"
+        )));
+    }
+}
+
 /// Consulta a la IA y publica las sugerencias; termina en `AwaitingSelection`.
+/// Con `input` guarda el resultado (o solo los candidatos si la IA falla).
 fn query_ai(
     config: &crate::models::AppConfig,
     duration: f64,
     candidates: &[crate::models::CandidateSegment],
+    input: Option<&std::path::Path>,
     tx: &Sender<ProgressEvent>,
     cancel: &AtomicBool,
 ) -> Result<(), Exit> {
@@ -245,8 +318,17 @@ fn query_ai(
         fraction: 0.0,
         message: "Consultando a la IA…".to_string(),
     });
-    let suggestions = ai::select_clips(config, duration, candidates)?;
+    let suggestions = match ai::select_clips(config, duration, candidates) {
+        Ok(s) => s,
+        Err(e) => {
+            if !matches!(e, ai::AiError::Cancelled) {
+                save_cache(input, config, duration, candidates, &[], tx);
+            }
+            return Err(e.into());
+        }
+    };
     check_cancel(cancel)?;
+    save_cache(input, config, duration, candidates, &suggestions, tx);
     if suggestions.is_empty() {
         return Err(Exit::Failed(
             "La IA no propuso ningún clip. Inténtalo de nuevo o prueba con otro modelo."
@@ -454,7 +536,7 @@ fn run_export(
                     &paths,
                     &req.input,
                     &req.output_dir,
-                    i + 1,
+                    req.number_offset + i + 1,
                     suggestion,
                     &clip_opts,
                     &mut Ctx {
@@ -619,6 +701,7 @@ mod tests {
             config,
             clips: vec![clip(2.0, 6.0, "uno"), clip(10.0, 14.0, "dos")],
             layouts: vec![None, None],
+            number_offset: 0,
         };
         let (tx, rx) = mpsc::channel();
         let handle = spawn_export(req, tx, Arc::new(AtomicBool::new(false)));
@@ -788,6 +871,7 @@ mod tests {
             config,
             clips: clips.clone(),
             layouts: vec![None; clips.len()],
+            number_offset: 0,
         };
         let sampler = RamSampler::start("b");
         let t = Instant::now();

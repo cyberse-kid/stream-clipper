@@ -27,6 +27,9 @@ PARA SACAR CLIPS
 2. En "Carpeta de salida" pulsa "Elegir..." y elige donde guardar todo.
 3. Pulsa "Analizar video" y espera. La app busca los momentos mas
    intensos y la IA propone una lista de clips.
+   Si ya analizaste ese mismo video con los mismos ajustes, se reutiliza
+   el resultado guardado (sin gastar tiempo ni IA); marca "Analizar de
+   nuevo" para forzarlo. "Borrar analisis guardados" esta en Ajustes.
 4. REVISA LA LISTA (aparece en "Revision de clips"):
    - Quita la marca de un clip para no exportarlo.
    - Cambia el titulo escribiendo sobre el (sera el nombre del archivo).
@@ -127,3 +130,5 @@ kills y muertes (League of Legends)" (viene marcada).
 Limites: solo Windows; los tiempos tienen unos 2 segundos de margen;
 si el video no es de LoL o el marcador esta oculto, la app lo avisa y
 sigue solo con el audio. Un VOD de 2 horas tarda 1-2 minutos mas.
+
+- Boton "Exportar vertical" en cada clip: exporta solo ese clip en vertical al instante (sin resumen, sin cambiar la seleccion). Luego puedes Abrir el archivo o ver su Carpeta. Un clip a la vez.

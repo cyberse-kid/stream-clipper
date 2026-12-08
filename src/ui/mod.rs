@@ -3,6 +3,7 @@
 mod candidates;
 mod layout_editor;
 mod main_panel;
+mod quick_export;
 mod results;
 mod review;
 mod settings;
@@ -136,6 +137,19 @@ pub struct StreamClipperApp {
     webcam: webcam::WebcamUi,
     /// Ventana "Diseño vertical".
     layout_editor: layout_editor::LayoutEditor,
+    /// Análisis guardado del video elegido (fecha y huellas).
+    cache_meta: Option<CacheMeta>,
+    /// Forzar el análisis completo ignorando lo guardado.
+    ignore_cache: bool,
+    /// Exportación vertical rápida de un clip (paralela a la revisión).
+    quick: quick_export::QuickState,
+}
+
+/// Datos mínimos de la entrada de caché del video elegido.
+struct CacheMeta {
+    saved_at: u64,
+    detection_fp: String,
+    ai_fp: String,
 }
 
 impl StreamClipperApp {
@@ -184,11 +198,41 @@ impl StreamClipperApp {
             transcription_models: ModelList::default(),
             webcam: webcam::WebcamUi::default(),
             layout_editor: layout_editor::LayoutEditor::default(),
+            cache_meta: None,
+            ignore_cache: false,
+            quick: quick_export::QuickState::default(),
         };
         app.check_ffmpeg();
         // Restos de vistas previas de ejecuciones anteriores (best effort, en un hilo).
         std::thread::spawn(media::preview::cleanup_stale);
         app
+    }
+
+    /// Vuelve a leer la caché del video elegido (al elegirlo o al terminar un análisis).
+    fn refresh_cache_info(&mut self) {
+        self.cache_meta = self
+            .input
+            .as_deref()
+            .and_then(crate::cache::lookup)
+            .map(|e| CacheMeta {
+                saved_at: e.saved_at,
+                detection_fp: e.detection_fp,
+                ai_fp: e.ai_fp,
+            });
+    }
+
+    /// Fecha del análisis guardado si se reutilizaría (los candidatos valen con la config actual).
+    fn reusable_cache_date(&self) -> Option<String> {
+        let m = self.cache_meta.as_ref()?;
+        (m.detection_fp == crate::cache::detection_fingerprint(&self.config))
+            .then(|| crate::cache::format_date(m.saved_at))
+    }
+
+    /// Si la IA también se reutiliza (misma huella de IA).
+    fn cache_has_same_ai(&self) -> bool {
+        self.cache_meta
+            .as_ref()
+            .is_some_and(|m| m.ai_fp == crate::cache::ai_fingerprint(&self.config))
     }
 
     fn is_running(&self) -> bool {
@@ -259,6 +303,7 @@ impl StreamClipperApp {
             return;
         }
         self.review.clear();
+        self.reset_quick_export();
         self.error = None;
         self.fraction = 0.0;
         self.message = String::new();
@@ -270,6 +315,7 @@ impl StreamClipperApp {
             self.saved_duration,
             self.config.clone(),
             self.saved_candidates.clone(),
+            self.input.clone(),
             tx,
             Arc::clone(&cancel),
         );
@@ -308,6 +354,7 @@ impl StreamClipperApp {
         };
         self.clips.clear();
         self.review.clear();
+        self.reset_quick_export();
         self.summary = None;
         self.preview_error = None;
         self.log.clear();
@@ -326,7 +373,11 @@ impl StreamClipperApp {
         let mut config = self.config.clone();
         // Para poder obtener max_clips clips hacen falta al menos tantos candidatos.
         config.analysis.max_candidates = effective_max_candidates(&config);
-        let req = AnalysisRequest { input, config };
+        let req = AnalysisRequest {
+            input,
+            config,
+            use_cache: !self.ignore_cache,
+        };
         let handle = pipeline::spawn_analysis(req, tx, Arc::clone(&cancel));
         self.job = Some(Job { rx, cancel, handle });
         self.push_log("Trabajo iniciado.");
@@ -397,6 +448,7 @@ impl StreamClipperApp {
             }
         }
 
+        self.poll_quick_export();
         self.chat_models.poll();
         self.transcription_models.poll();
 
@@ -425,6 +477,7 @@ impl StreamClipperApp {
             }
             // El hilo ya terminó (o está terminando); soltamos el handle sin bloquear.
             self.job = None;
+            self.refresh_cache_info();
         }
     }
 
@@ -471,6 +524,7 @@ impl StreamClipperApp {
             }
             ProgressEvent::SuggestionsReceived(s) => {
                 self.push_log(format!("La IA sugirió {} clips.", s.len()));
+                self.reset_quick_export();
                 self.review = s
                     .into_iter()
                     .map(|mut suggestion| {
@@ -537,6 +591,7 @@ impl eframe::App for StreamClipperApp {
             || self.ffmpeg_rx.is_some()
             || self.conn_rx.is_some()
             || self.preview_rx.is_some()
+            || self.quick_export_busy()
             || self.webcam.loading()
             || self.layout_editor_busy()
             || self.chat_models.loading()
@@ -548,6 +603,7 @@ impl eframe::App for StreamClipperApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         media::preview::cleanup_own();
+        self.quick.shutdown();
         if let Some(job) = self.job.take() {
             job.cancel.store(true, Ordering::Relaxed);
             // Espera breve para que el hilo mate los ffmpeg hijos.

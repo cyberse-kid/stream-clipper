@@ -1,6 +1,7 @@
 //! Reproductor ligero para el editor de diseño vertical.
 //!
-//! Sin audio (solo sirve para encuadrar). Dos piezas:
+//! Con audio opcional (ver [`super::sound`]); el reloj de audio manda sobre
+//! el vídeo. Dos piezas:
 //! - [`Player`]: un hilo que lanza ffmpeg desde un instante, lee fotogramas
 //!   RGBA de tamaño fijo y los entrega ritmados a tiempo real por un canal
 //!   acotado. Nunca guarda más de unos pocos fotogramas en memoria.
@@ -16,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::sound::{AudioFeed, AudioHandle};
 use super::{FfmpegPaths, MediaError, drain_stderr, hidden_command, join_stderr};
 
 /// Fotogramas por segundo de la reproducción.
@@ -247,6 +249,8 @@ pub struct PlayerSpec {
     pub end: Option<f64>,
     pub w: usize,
     pub h: usize,
+    /// Salida de audio; `None`: sin sonido.
+    pub audio: Option<AudioHandle>,
 }
 
 /// Evento del reproductor.
@@ -266,6 +270,29 @@ pub struct Player {
     child: Arc<Mutex<Child>>,
     rx: Receiver<PlayerEvent>,
     handle: Option<JoinHandle<()>>,
+    audio: Option<AudioFeed>,
+}
+
+/// Reloj de la reproducción: el audio manda mientras suene; si no hay audio
+/// (o se acaba) se sigue con el reloj de pared desde el último valor.
+struct Clock {
+    audio: Option<AudioHandle>,
+    anchor: Instant,
+    anchor_secs: f64,
+}
+
+impl Clock {
+    fn now(&mut self) -> Duration {
+        if let Some(a) = &self.audio {
+            let c = a.clock();
+            if c.started && !c.drained {
+                self.anchor = Instant::now();
+                self.anchor_secs = c.secs;
+                return Duration::from_secs_f64(c.secs);
+            }
+        }
+        Duration::from_secs_f64(self.anchor_secs) + self.anchor.elapsed()
+    }
 }
 
 /// Envía un evento sin bloquear indefinidamente. Los fotogramas se descartan
@@ -297,6 +324,11 @@ fn send_event(
 
 impl Player {
     pub fn start(spec: PlayerSpec, wake_ui: Option<Wake>) -> Result<Player, MediaError> {
+        let audio_feed = spec
+            .audio
+            .as_ref()
+            .and_then(|a| AudioFeed::start(a, &spec.paths, &spec.input, spec.start, spec.end));
+        let clock_audio = audio_feed.as_ref().and(spec.audio.clone());
         let mut cmd = hidden_command(&spec.paths.ffmpeg);
         cmd.args(["-hide_banner", "-nostdin", "-v", "error"])
             .arg("-ss")
@@ -316,13 +348,20 @@ impl Player {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|source| MediaError::Spawn {
-            tool: "ffmpeg",
-            source,
-        })?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(source) => {
+                drop(audio_feed);
+                return Err(MediaError::Spawn {
+                    tool: "ffmpeg",
+                    source,
+                });
+            }
+        };
         let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             let _ = child.kill();
             let _ = child.wait();
+            drop(audio_feed);
             return Err(MediaError::InvalidMedia(
                 "No se pudieron abrir las tuberías de ffmpeg.".into(),
             ));
@@ -336,7 +375,7 @@ impl Player {
         let frame_len = spec.w * spec.h * 4;
         let start = spec.start;
         let handle = std::thread::spawn(move || {
-            let mut t0: Option<Instant> = None;
+            let mut clock: Option<Clock> = None;
             let mut index: u64 = 0;
             let mut got_any = false;
             let outcome = loop {
@@ -348,18 +387,32 @@ impl Player {
                     break Some(got_any);
                 }
                 got_any = true;
-                let t0 = *t0.get_or_insert_with(Instant::now);
-                match pace(t0.elapsed(), index, PLAY_FPS) {
+                let clock = clock.get_or_insert_with(|| {
+                    // Primer fotograma: esperar (acotado) a que suene el audio.
+                    if let Some(a) = &clock_audio {
+                        a.wait_started(Duration::from_millis(1500), &stop_t);
+                    }
+                    Clock {
+                        audio: clock_audio.clone(),
+                        anchor: Instant::now(),
+                        anchor_secs: 0.0,
+                    }
+                });
+                match pace(clock.now(), index, PLAY_FPS) {
                     Pace::Drop => {
                         index += 1;
                         continue;
                     }
                     Pace::Wait(d) => {
                         // Dormir en tramos cortos para reaccionar a la parada.
-                        let until = Instant::now() + d;
-                        while Instant::now() < until && !stop_t.load(Ordering::Relaxed) {
-                            let left = until.saturating_duration_since(Instant::now());
-                            std::thread::sleep(left.min(Duration::from_millis(20)));
+                        // Se recalcula con el reloj (el de audio puede ir distinto).
+                        let mut wait = d;
+                        while !wait.is_zero() && !stop_t.load(Ordering::Relaxed) {
+                            std::thread::sleep(wait.min(Duration::from_millis(10)));
+                            wait = match pace(clock.now(), index, PLAY_FPS) {
+                                Pace::Wait(d) => d,
+                                _ => Duration::ZERO,
+                            };
                         }
                     }
                     Pace::Show => {}
@@ -394,6 +447,7 @@ impl Player {
             child,
             rx,
             handle: Some(handle),
+            audio: audio_feed,
         })
     }
 
@@ -406,6 +460,9 @@ impl Player {
         self.stop.store(true, Ordering::Relaxed);
         if let Ok(mut c) = self.child.lock() {
             let _ = c.kill();
+        }
+        if let Some(a) = &mut self.audio {
+            a.stop();
         }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -484,6 +541,7 @@ mod tests {
             end,
             w: 160,
             h: 90,
+            audio: None,
         }
     }
 
@@ -635,6 +693,83 @@ mod tests {
         }
     }
 
+    /// Mide inicio de audio, desfase tras ~20 s y RAM con audio real.
+    /// `cargo test measure_audio -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_audio() {
+        let Ok(paths) = crate::media::ffmpeg::resolve(None) else {
+            println!("sin ffmpeg");
+            return;
+        };
+        let video = PathBuf::from(
+            std::env::var("SC_LATENCY_VIDEO")
+                .unwrap_or_else(|_| r"D:\Descargas 2\diecto.mp4".to_string()),
+        );
+        if !video.exists() {
+            println!("no existe {video:?}");
+            return;
+        }
+        let out = match crate::media::sound::AudioOut::open() {
+            Ok(o) => o,
+            Err(e) => {
+                println!("sin audio: {e}");
+                return;
+            }
+        };
+        let handle = out.handle();
+        let ram0 = working_set_mb(&format!("Id {}", std::process::id()));
+        for start in [60.0, 3600.0] {
+            let mut spec = spec_hd(&paths, &video, start, 960, 540);
+            spec.audio = Some(handle.clone());
+            let t = Instant::now();
+            let Ok(mut p) = Player::start(spec, None) else {
+                println!("no arrancó");
+                continue;
+            };
+            let mut first_frame = None;
+            let mut audio_start = None;
+            let mut max_skew: f64 = 0.0;
+            let mut ram = 0u64;
+            let mut ram_ff = 0u64;
+            while t.elapsed() < Duration::from_secs(21) {
+                if audio_start.is_none() && handle.clock().started {
+                    audio_start = Some(t.elapsed());
+                }
+                match p.try_recv() {
+                    Ok(PlayerEvent::Frame { time, .. }) => {
+                        if first_frame.is_none() {
+                            first_frame = Some(t.elapsed());
+                        }
+                        let c = handle.clock();
+                        if c.started && t.elapsed() > Duration::from_secs(5) {
+                            let skew = (time - start) - c.secs;
+                            max_skew = max_skew.max(skew.abs());
+                            if t.elapsed() > Duration::from_secs(20) {
+                                println!("  desfase video-audio a ~20 s: {:.0} ms", skew * 1000.0);
+                            }
+                        }
+                        // (la medición de RAM bloquea ~0,4 s: se hace una sola vez)
+                        if ram == 0 && t.elapsed() > Duration::from_secs(10) {
+                            ram = working_set_mb(&format!("Id {}", std::process::id()));
+                            ram_ff = working_set_mb("Name ffmpeg");
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+            p.stop();
+            println!(
+                "audio+video desde {start:>6.0}s: primer fotograma {:?} ms, audio suena a {:?} ms, desfase max {:.0} ms, RAM test {ram0} -> {ram} MB, ffmpeg ~{ram_ff} MB",
+                first_frame.map(|d| d.as_millis()),
+                audio_start.map(|d| d.as_millis()),
+                max_skew * 1000.0
+            );
+        }
+        drop(out);
+    }
+
     fn spec_hd(paths: &FfmpegPaths, video: &Path, start: f64, w: usize, h: usize) -> PlayerSpec {
         PlayerSpec {
             paths: paths.clone(),
@@ -643,6 +778,7 @@ mod tests {
             end: None,
             w,
             h,
+            audio: None,
         }
     }
 

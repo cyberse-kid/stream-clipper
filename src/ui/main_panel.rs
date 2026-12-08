@@ -63,6 +63,8 @@ impl StreamClipperApp {
                         self.saved_candidates.clear();
                         self.saved_duration = 0.0;
                         self.manual.show_candidates = false;
+                        self.ignore_cache = false;
+                        self.refresh_cache_info();
                         self.persist_config_quiet();
                     }
                 }
@@ -71,6 +73,20 @@ impl StreamClipperApp {
                     None => ui.weak("Ningún video seleccionado"),
                 };
             });
+            if let Some(date) = self.reusable_cache_date() {
+                ui.horizontal_wrapped(|ui| {
+                    let what = if self.cache_has_same_ai() {
+                        "Se reutilizará el resultado."
+                    } else {
+                        "Se reutilizarán los momentos detectados y solo se consultará de nuevo a la IA."
+                    };
+                    ui.weak(format!("Este video ya fue analizado ({date}). {what}"));
+                    ui.checkbox(
+                        &mut self.ignore_cache,
+                        "Analizar de nuevo (ignorar lo guardado)",
+                    );
+                });
+            }
 
             ui.add_space(6.0);
             ui.heading("Carpeta de salida");

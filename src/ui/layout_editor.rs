@@ -17,6 +17,7 @@ use crate::media::frame::extract_frame_rgba_sized;
 use crate::media::player::{
     Player, PlayerEvent, PlayerSpec, SEEK_DEBOUNCE, SeekMode, SeekWorker, Wake, debounce_ready,
 };
+use crate::media::sound::{self, AudioOut};
 use crate::models::{NormRect, OutputFormat, PortraitLayout};
 
 /// Resolución del fotograma del editor (se escala sin conservar el aspecto).
@@ -308,6 +309,10 @@ pub(super) struct LayoutEditor {
     playing: bool,
     repeat: bool,
     player: Option<Player>,
+    /// Salida de audio (se abre al primer play) y aviso si no hay.
+    audio: Option<AudioOut>,
+    audio_tried: bool,
+    audio_warn: Option<String>,
     seeker: Option<SeekWorker>,
     wake: Option<Wake>,
     /// Última petición de fotograma suelto y última aplicada.
@@ -419,6 +424,7 @@ impl LayoutEditor {
     /// Libera ffmpeg y los hilos al cerrar el editor.
     fn shutdown(&mut self) {
         self.pause();
+        self.audio = None;
         self.seeker = None;
         self.pending_seek = None;
     }
@@ -437,6 +443,13 @@ impl LayoutEditor {
             self.time = self.range_start();
         }
         self.pending_seek = None;
+        if self.audio.is_none() && !self.audio_tried {
+            self.audio_tried = true;
+            match AudioOut::open() {
+                Ok(a) => self.audio = Some(a),
+                Err(_) => self.audio_warn = Some("Sin salida de audio".into()),
+            }
+        }
         let spec = PlayerSpec {
             paths,
             input: self.input.clone(),
@@ -444,6 +457,7 @@ impl LayoutEditor {
             end: Some(self.play_end()),
             w: EDIT_W,
             h: EDIT_H,
+            audio: self.audio.as_ref().map(AudioOut::handle),
         };
         match Player::start(spec, self.wake.clone()) {
             Ok(p) => {
@@ -1036,9 +1050,53 @@ fn media_button(ui: &mut egui::Ui, kind: MediaKind, active: bool, enabled: bool)
     }
 }
 
+/// Botón de altavoz dibujado: con ondas (sonido) o con una cruz (silencio).
+fn speaker_button(ui: &mut egui::Ui, muted: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::click());
+    let bg = if resp.hovered() {
+        Color32::from_gray(70)
+    } else {
+        Color32::from_gray(50)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, bg);
+    let c = rect.center();
+    let fg = Color32::WHITE;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pos2(c.x - 8.0, c.y - 3.0),
+            pos2(c.x - 4.0, c.y - 3.0),
+            pos2(c.x + 1.0, c.y - 8.0),
+            pos2(c.x + 1.0, c.y + 8.0),
+            pos2(c.x - 4.0, c.y + 3.0),
+            pos2(c.x - 8.0, c.y + 3.0),
+        ],
+        fg,
+        egui::Stroke::NONE,
+    ));
+    if muted {
+        let red = egui::Stroke::new(2.0, Color32::from_rgb(0xEF, 0x44, 0x44));
+        painter.line_segment(
+            [pos2(c.x + 4.0, c.y - 5.0), pos2(c.x + 10.0, c.y + 5.0)],
+            red,
+        );
+        painter.line_segment(
+            [pos2(c.x + 10.0, c.y - 5.0), pos2(c.x + 4.0, c.y + 5.0)],
+            red,
+        );
+    } else {
+        let st = egui::Stroke::new(1.5, fg);
+        painter.line_segment([pos2(c.x + 4.0, c.y - 3.0), pos2(c.x + 6.0, c.y)], st);
+        painter.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 4.0, c.y + 3.0)], st);
+        painter.line_segment([pos2(c.x + 7.0, c.y - 6.0), pos2(c.x + 10.0, c.y)], st);
+        painter.line_segment([pos2(c.x + 10.0, c.y), pos2(c.x + 7.0, c.y + 6.0)], st);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn time_bar(ui: &mut egui::Ui, ed: &mut LayoutEditor) {
     ui.horizontal(|ui| {
-        let hint = "Sin audio: sirve para encuadrar. ←/→ avanzan o retroceden 1 s (Mayús: 5 s).";
+        let hint = "←/→ avanzan o retroceden 1 s (Mayús: 5 s).";
         let playing = ed.playing;
         let play = media_button(ui, MediaKind::Play, playing, !playing)
             .on_hover_text(format!("Reproducir (Espacio). {hint}"));
@@ -1049,6 +1107,25 @@ fn time_bar(ui: &mut egui::Ui, ed: &mut LayoutEditor) {
         }
         if playing {
             ui.colored_label(Color32::from_rgb(0x22, 0xC5, 0x5E), "● Reproduciendo");
+        }
+        let muted = sound::muted();
+        if speaker_button(ui, muted)
+            .on_hover_text(if muted { "Activar sonido" } else { "Silenciar" })
+            .clicked()
+        {
+            sound::set_muted(!muted);
+        }
+        let mut vol = sound::volume_pct();
+        ui.spacing_mut().slider_width = 70.0;
+        let r = ui.add(egui::Slider::new(&mut vol, 0..=100).suffix(" %"));
+        if r.changed() {
+            sound::set_volume_pct(vol);
+            if vol > 0 && muted {
+                sound::set_muted(false);
+            }
+        }
+        if let Some(w) = &ed.audio_warn {
+            ui.weak(w.as_str());
         }
         ui.checkbox(&mut ed.repeat, "Repetir")
             .on_hover_text("Vuelve al inicio del clip al llegar al final");
