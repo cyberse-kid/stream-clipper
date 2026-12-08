@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::models::{AiProvider, AppConfig};
+use crate::models::{AiProvider, AnalysisParams, AppConfig, CONFIG_VERSION};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -54,9 +54,36 @@ fn migrate_retired_model(cfg: &mut AppConfig) -> bool {
     false
 }
 
+/// Migra a los defaults de la versión 2 solo los valores que siguen siendo el
+/// default antiguo (no pisa lo que el usuario cambió). Devuelve true si cambió
+/// la versión.
+fn migrate_params(cfg: &mut AppConfig) -> bool {
+    if cfg.config_version >= CONFIG_VERSION {
+        return false;
+    }
+    let new = AnalysisParams::default();
+    let a = &mut cfg.analysis;
+    if a.pre_roll_sec == 8.0 {
+        a.pre_roll_sec = new.pre_roll_sec;
+    }
+    if a.merge_gap_sec == 4.0 {
+        a.merge_gap_sec = new.merge_gap_sec;
+    }
+    if a.max_candidates == 30 {
+        a.max_candidates = new.max_candidates;
+    }
+    if cfg.transcribe_max == 15 {
+        cfg.transcribe_max = AppConfig::default().transcribe_max;
+    }
+    cfg.config_version = CONFIG_VERSION;
+    true
+}
+
 fn load_from(path: &Path) -> Result<AppConfig, ConfigError> {
     let mut cfg = load_raw(path)?;
-    if migrate_retired_model(&mut cfg) {
+    let model_changed = migrate_retired_model(&mut cfg);
+    let params_changed = migrate_params(&mut cfg);
+    if model_changed || params_changed {
         // Best effort: si no se puede guardar, la migración se repetirá al cargar.
         let _ = save_to(path, &cfg);
     }
@@ -217,7 +244,7 @@ mod tests {
         assert!(cfg.transcribe);
         assert_eq!(cfg.transcription_model, "whisper-large-v3-turbo");
         assert_eq!(cfg.transcription_language, "es");
-        assert_eq!(cfg.transcribe_max, 15);
+        assert_eq!(cfg.transcribe_max, 30);
         assert!(cfg.transcription_keywords.contains("pentakill"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -245,6 +272,45 @@ mod tests {
         assert_eq!(load_from(&path).unwrap().model, "llama-3.3-70b-versatile");
         std::fs::write(&path, "model = \"qwen/qwen3.6-27b\"\n").unwrap();
         assert_eq!(load_from(&path).unwrap().model, "qwen/qwen3.6-27b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_defaults_are_migrated_and_custom_values_kept() {
+        let dir = tmp_dir("migparams");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "transcribe_max = 15
+[analysis]
+pre_roll_sec = 8.0
+merge_gap_sec = 7.0
+max_candidates = 30
+",
+        )
+        .unwrap();
+        let cfg = load_from(&path).unwrap();
+        assert_eq!(cfg.config_version, CONFIG_VERSION);
+        assert_eq!(cfg.analysis.pre_roll_sec, 5.0);
+        assert_eq!(cfg.analysis.merge_gap_sec, 7.0);
+        assert_eq!(cfg.analysis.max_candidates, 40);
+        assert_eq!(cfg.transcribe_max, 30);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("config_version = 2"));
+        // Ya migrada: un valor puesto a mano igual al antiguo no se vuelve a tocar.
+        std::fs::write(
+            &path,
+            "config_version = 2
+transcribe_max = 15
+[analysis]
+pre_roll_sec = 8.0
+",
+        )
+        .unwrap();
+        let cfg = load_from(&path).unwrap();
+        assert_eq!(cfg.transcribe_max, 15);
+        assert_eq!(cfg.analysis.pre_roll_sec, 8.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

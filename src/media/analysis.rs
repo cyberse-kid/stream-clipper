@@ -16,6 +16,11 @@ use crate::models::{AnalysisParams, CandidateSegment};
 const DB_FLOOR: f32 = -90.0;
 /// Por debajo de este nivel una ventana nunca se considera "caliente".
 const SILENCE_GUARD_DB: f32 = -50.0;
+/// Las ventanas por debajo de este nivel (silencio, pantalla de carga, muerte)
+/// no cuentan para el baseline.
+const BASELINE_SILENCE_DB: f32 = -60.0;
+/// El baseline nunca baja de este piso: salir de un silencio no regala dB.
+const BASELINE_FLOOR_DB: f32 = -55.0;
 /// Incremento mínimo de progreso entre notificaciones.
 const PROGRESS_STEP: f32 = 0.005;
 
@@ -44,6 +49,16 @@ struct Event {
     baseline_at_peak: f32,
 }
 
+/// Información de una ventana procesada (para trazas y diagnóstico).
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct WindowTrace {
+    t0: f64,
+    db: f32,
+    baseline: f32,
+    hot: bool,
+}
+
 /// Detector que recibe valores dB uno a uno (una ventana cada vez).
 struct Detector {
     window_sec: f64,
@@ -52,6 +67,7 @@ struct Detector {
     baseline_len: usize,
     history: VecDeque<f32>,
     sum: f64,
+    active: usize,
     index: u64,
     events: Vec<Event>,
 }
@@ -66,21 +82,25 @@ impl Detector {
             baseline_len,
             history: VecDeque::with_capacity(baseline_len + 1),
             sum: 0.0,
+            active: 0,
             index: 0,
             events: Vec::new(),
         }
     }
 
-    fn push(&mut self, db: f32) {
+    fn push(&mut self, db: f32) -> WindowTrace {
         let baseline = if self.history.is_empty() {
-            db
+            db.max(BASELINE_FLOOR_DB)
+        } else if self.active == 0 {
+            BASELINE_FLOOR_DB
         } else {
-            (self.sum / self.history.len() as f64) as f32
+            ((self.sum / self.active as f64) as f32).max(BASELINE_FLOOR_DB)
         };
         let t0 = self.index as f64 * self.window_sec;
         let t1 = t0 + self.window_sec;
 
-        if db > baseline + self.threshold_db && db > SILENCE_GUARD_DB {
+        let hot = db > baseline + self.threshold_db && db > SILENCE_GUARD_DB;
+        if hot {
             match self.events.last_mut() {
                 Some(ev) if t0 - ev.end <= self.merge_gap_sec + 1e-9 => {
                     ev.end = t1;
@@ -105,13 +125,24 @@ impl Detector {
         }
 
         self.history.push_back(db);
-        self.sum += f64::from(db);
+        if db > BASELINE_SILENCE_DB {
+            self.sum += f64::from(db);
+            self.active += 1;
+        }
         if self.history.len() > self.baseline_len
             && let Some(old) = self.history.pop_front()
+            && old > BASELINE_SILENCE_DB
         {
             self.sum -= f64::from(old);
+            self.active -= 1;
         }
         self.index += 1;
+        WindowTrace {
+            t0,
+            db,
+            baseline,
+            hot,
+        }
     }
 
     fn windows(&self) -> u64 {
@@ -134,6 +165,8 @@ struct Seg {
     count: u32,
     hot_sec: f64,
     baseline: f32,
+    /// Eventos crudos que componen el segmento.
+    bursts: u32,
 }
 
 /// Limita `seg` a `max_len` centrándolo en el pico.
@@ -178,7 +211,86 @@ fn build_segments(
     duration_sec: f64,
     params: &AnalysisParams,
 ) -> Vec<CandidateSegment> {
-    let mut segs: Vec<Seg> = events
+    let mut scored = score_segments(events, duration_sec, params);
+    scored.truncate(params.max_candidates);
+    scored.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    for (i, c) in scored.iter_mut().enumerate() {
+        c.id = (i + 1) as u32;
+    }
+    scored
+}
+
+/// Evento crudo con su ventana ya acolchada (pre/post roll y mínimo).
+struct Padded<'a> {
+    ev: &'a Event,
+    start: f64,
+    end: f64,
+}
+
+/// Construye el segmento de un bloque de eventos consecutivos: cada estadística
+/// (pico, media, baseline, tiempo caliente) sale solo de sus propios eventos.
+fn block_seg(block: &[Padded], window_sec: f64) -> Seg {
+    let mut seg = Seg {
+        start: block[0].start,
+        end: block.iter().map(|p| p.end).fold(block[0].end, f64::max),
+        peak_db: f32::NEG_INFINITY,
+        peak_time: block[0].ev.peak_time,
+        sum_db: 0.0,
+        count: 0,
+        hot_sec: 0.0,
+        baseline: block[0].ev.baseline_at_peak,
+        bursts: block.len() as u32,
+    };
+    for p in block {
+        if p.ev.peak_db > seg.peak_db {
+            seg.peak_db = p.ev.peak_db;
+            seg.peak_time = p.ev.peak_time;
+            seg.baseline = p.ev.baseline_at_peak;
+        }
+        seg.sum_db += p.ev.sum_db;
+        seg.count += p.ev.count;
+        seg.hot_sec += f64::from(p.ev.count) * window_sec;
+    }
+    seg
+}
+
+/// Reparte una cadena de eventos solapados en bloques de como mucho
+/// `max_clip_sec` (con padding), de forma voraz y sin perder ningún evento.
+/// Un evento que por sí solo supera el máximo se centra en su propio pico.
+fn split_chain(chain: &[Padded], params: &AnalysisParams) -> Vec<Seg> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chain.len() {
+        let mut j = i + 1;
+        if chain[i].end - chain[i].start <= params.max_clip_sec {
+            while j < chain.len() && chain[j].end - chain[i].start <= params.max_clip_sec {
+                j += 1;
+            }
+        }
+        let mut seg = block_seg(&chain[i..j], params.window_sec);
+        cap_length(&mut seg, params.max_clip_sec);
+        out.push(seg);
+        i = j;
+    }
+    out
+}
+
+/// Bonus por ráfagas adicionales dentro del bloque (acción sostenida: varias
+/// explosiones seguidas, p. ej. una multikill) y su tope.
+const BURST_BONUS: f32 = 1.5;
+const BURST_BONUS_MAX: f32 = 4.5;
+/// Máximo de segundos calientes que aportan bonus de duración.
+const BONUS_HOT_CAP_SEC: f64 = 10.0;
+
+/// Puntúa todos los eventos; los encadenados que superan `max_clip_sec` se
+/// dividen en varios candidatos. Devuelve los candidatos por score desc
+/// (sin recorte a `max_candidates`, ids a 0).
+fn score_segments(
+    events: &[Event],
+    duration_sec: f64,
+    params: &AnalysisParams,
+) -> Vec<CandidateSegment> {
+    let mut padded: Vec<Padded> = events
         .iter()
         .map(|ev| {
             let mut seg = Seg {
@@ -188,44 +300,49 @@ fn build_segments(
                 peak_time: ev.peak_time,
                 sum_db: ev.sum_db,
                 count: ev.count,
-                hot_sec: f64::from(ev.count) * params.window_sec,
+                hot_sec: 0.0,
                 baseline: ev.baseline_at_peak,
+                bursts: 1,
             };
             if seg.end < seg.start {
                 seg.end = seg.start;
             }
             expand_to_min(&mut seg, params.min_clip_sec, duration_sec);
-            cap_length(&mut seg, params.max_clip_sec);
-            seg
+            Padded {
+                ev,
+                start: seg.start,
+                end: seg.end,
+            }
         })
         .collect();
+    padded.sort_by(|a, b| a.start.total_cmp(&b.start));
 
-    segs.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let mut merged: Vec<Seg> = Vec::with_capacity(segs.len());
-    for seg in segs {
-        match merged.last_mut() {
-            Some(last) if seg.start < last.end => {
-                last.end = last.end.max(seg.end);
-                if seg.peak_db > last.peak_db {
-                    last.peak_db = seg.peak_db;
-                    last.peak_time = seg.peak_time;
-                    last.baseline = seg.baseline;
-                }
-                last.sum_db += seg.sum_db;
-                last.count += seg.count;
-                last.hot_sec += seg.hot_sec;
-            }
-            _ => merged.push(seg),
+    // Cadenas de eventos cuyas ventanas acolchadas se solapan.
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut chain_start = 0;
+    let mut chain_end = f64::NEG_INFINITY;
+    for k in 0..=padded.len() {
+        let breaks = k == padded.len() || (k > chain_start && padded[k].start >= chain_end);
+        if breaks && k > chain_start {
+            segs.extend(split_chain(&padded[chain_start..k], params));
+            chain_start = k;
+        }
+        if k < padded.len() {
+            chain_end = if k == chain_start {
+                padded[k].end
+            } else {
+                chain_end.max(padded[k].end)
+            };
         }
     }
 
-    let mut scored: Vec<CandidateSegment> = merged
+    let mut scored: Vec<CandidateSegment> = segs
         .into_iter()
-        .map(|mut seg| {
-            cap_length(&mut seg, params.max_clip_sec);
+        .map(|seg| {
             let mean = (seg.sum_db / f64::from(seg.count.max(1))) as f32;
-            let bonus = (seg.hot_sec.min(20.0) * 0.1) as f32;
-            let score = (seg.peak_db - seg.baseline) + 0.5 * (mean - seg.baseline) + bonus;
+            let bonus = (seg.hot_sec.min(BONUS_HOT_CAP_SEC) * 0.1) as f32;
+            let bursts = (BURST_BONUS * seg.bursts.saturating_sub(1) as f32).min(BURST_BONUS_MAX);
+            let score = (seg.peak_db - seg.baseline) + 0.5 * (mean - seg.baseline) + bonus + bursts;
             let start = round1(seg.start);
             let end = round1(seg.end);
             CandidateSegment {
@@ -243,11 +360,6 @@ fn build_segments(
         .collect();
 
     scored.sort_by(|a, b| b.score.total_cmp(&a.score));
-    scored.truncate(params.max_candidates);
-    scored.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
-    for (i, c) in scored.iter_mut().enumerate() {
-        c.id = (i + 1) as u32;
-    }
     scored
 }
 
@@ -279,6 +391,31 @@ pub fn analyze_audio(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<Vec<CandidateSegment>, MediaError> {
+    let (events, effective_duration) = run_detection(
+        paths,
+        input,
+        duration_sec,
+        params,
+        cancel,
+        on_progress,
+        &mut |_| {},
+    )?;
+    let candidates = build_segments(&events, effective_duration, params);
+    on_progress(1.0);
+    Ok(candidates)
+}
+
+/// Lee el audio, detecta eventos y llama a `on_window` por cada ventana.
+/// Devuelve los eventos y la duración efectiva.
+fn run_detection(
+    paths: &FfmpegPaths,
+    input: &Path,
+    duration_sec: f64,
+    params: &AnalysisParams,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(f32),
+    on_window: &mut dyn FnMut(&WindowTrace),
+) -> Result<(Vec<Event>, f64), MediaError> {
     if params.window_sec.is_nan() || params.window_sec <= 0.0 || params.sample_rate == 0 {
         return Err(MediaError::InvalidMedia(
             "Parámetros de análisis no válidos (ventana o frecuencia de muestreo).".into(),
@@ -340,7 +477,8 @@ pub fn analyze_audio(
         let full = count == window_samples;
         // Una cola muy corta es ruido de redondeo: se ignora.
         if full || count * 4 >= window_samples {
-            detector.push(rms_db(&samples[..count]));
+            let tr = detector.push(rms_db(&samples[..count]));
+            on_window(&tr);
         }
         if duration_sec > 0.0 {
             let frac =
@@ -377,9 +515,7 @@ pub fn analyze_audio(
     } else {
         processed
     };
-    let candidates = build_segments(&detector.into_events(), effective_duration, params);
-    on_progress(1.0);
-    Ok(candidates)
+    Ok((detector.into_events(), effective_duration))
 }
 
 #[cfg(test)]
@@ -532,6 +668,50 @@ mod tests {
     }
 
     #[test]
+    fn long_chain_is_split_without_losing_events() {
+        let p = params();
+        let mut v = base(100, -40.0);
+        for t in (20..=60).step_by(4) {
+            v[t] = -10.0;
+        }
+        v[44] = -2.0; // pico más alto, en mitad de la cadena
+        let ev = detect(&v, &p);
+        assert!(ev.len() >= 10, "{}", ev.len());
+        let c = score_segments(&ev, 100.0, &p);
+        assert!(c.len() >= 3, "{c:?}");
+        for e in &ev {
+            assert!(
+                c.iter()
+                    .any(|s| s.start_sec <= e.start && s.end_sec >= e.end),
+                "evento {e:?} perdido en {c:?}"
+            );
+        }
+        assert!(c.iter().all(|s| s.duration_sec <= p.max_clip_sec + 0.01));
+        // El pico global sigue estando en un candidato con su propio pico.
+        assert!(c.iter().any(|s| s.peak_db > -3.0));
+        // El resto de candidatos conserva su propio pico (no el global).
+        assert!(c.iter().filter(|s| s.peak_db < -5.0).count() >= 2);
+    }
+
+    #[test]
+    fn single_long_event_is_centered_on_its_peak() {
+        let mut p = params();
+        p.max_clip_sec = 10.0;
+        let mut v = base(100, -40.0);
+        p.merge_gap_sec = 100.0;
+        for t in [20, 40, 50, 59] {
+            v[t] = -20.0;
+        }
+        v[30] = -5.0;
+        let ev = detect(&v, &p);
+        assert_eq!(ev.len(), 1);
+        let c = build_segments(&ev, 100.0, &p);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].duration_sec, 10.0);
+        assert_eq!((c[0].start_sec, c[0].end_sec), (25.5, 35.5));
+    }
+
+    #[test]
     fn max_candidates_keeps_best_sorted_by_start() {
         let mut p = params();
         p.max_candidates = 2;
@@ -545,6 +725,18 @@ mod tests {
         assert!(c[0].start_sec < c[1].start_sec);
         assert_eq!((c[0].id, c[1].id), (1, 2));
         assert!(c[0].start_sec < 60.0 && c[1].start_sec > 90.0);
+    }
+
+    #[test]
+    fn silence_does_not_inflate_score() {
+        let p = params();
+        let mut v = base(40, -80.0);
+        v.extend(base(5, -30.0));
+        let ev = detect(&v, &p);
+        let c = build_segments(&ev, 45.0, &p);
+        assert!(!c.is_empty());
+        assert!(c[0].baseline_db >= BASELINE_FLOOR_DB, "{:?}", c[0]);
+        assert!(c[0].peak_db - c[0].baseline_db <= 25.01, "{:?}", c[0]);
     }
 
     #[test]
@@ -605,6 +797,132 @@ mod tests {
             c.iter().any(|s| s.start_sec <= 32.0 && s.end_sec >= 30.0),
             "{c:?}"
         );
+    }
+
+    fn parse_time(s: &str) -> f64 {
+        let parts: Vec<f64> = s
+            .split(':')
+            .map(|p| p.trim().parse::<f64>().unwrap_or(0.0))
+            .collect();
+        parts.iter().fold(0.0, |acc, v| acc * 60.0 + v)
+    }
+
+    fn mmss(t: f64) -> String {
+        let t = t.max(0.0) as u64;
+        format!("{}:{:02}", t / 60, t % 60)
+    }
+
+    /// Diagnóstico manual: SC_DIAG_INPUT, SC_DIAG_AT (s o mm:ss), SC_DIAG_SPAN (s, def. 90).
+    /// `cargo test diagnose_file -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn diagnose_file() {
+        let input = std::env::var("SC_DIAG_INPUT").expect("SC_DIAG_INPUT");
+        let at = parse_time(&std::env::var("SC_DIAG_AT").expect("SC_DIAG_AT"));
+        let span = std::env::var("SC_DIAG_SPAN")
+            .ok()
+            .map_or(90.0, |v| parse_time(&v));
+        let paths = tool_paths().expect("ffmpeg no encontrado");
+        let input = Path::new(&input);
+        let duration = crate::media::ffmpeg::probe_duration(&paths, input).expect("ffprobe");
+        let params = AnalysisParams::default();
+        let cancel = AtomicBool::new(false);
+        let (lo, hi) = (at - span / 2.0, at + span / 2.0);
+        let mut trace: Vec<WindowTrace> = Vec::new();
+        let started = std::time::Instant::now();
+        let (events, eff) = run_detection(
+            &paths,
+            input,
+            duration,
+            &params,
+            &cancel,
+            &mut |_| {},
+            &mut |w| {
+                if w.t0 >= lo && w.t0 <= hi {
+                    trace.push(*w);
+                }
+            },
+        )
+        .expect("análisis");
+        let all = score_segments(&events, eff, &params);
+        println!("duracion={duration:.1}s analisis={:.1?}", started.elapsed());
+        println!(
+            "eventos detectados={} candidatos tras fusion (sin limite)={} limite={}",
+            events.len(),
+            all.len(),
+            params.max_candidates
+        );
+        println!(
+            "eventos crudos (antes de pre/post roll, fusion y recorte) que tocan AT+-{span:.0}s:"
+        );
+        for e in events
+            .iter()
+            .filter(|e| e.end >= lo - span && e.start <= hi + span)
+        {
+            println!(
+                "  {}-{} ({:.0}s, {} ventanas calientes) peak {:.1} dB en {} base {:.1}",
+                mmss(e.start),
+                mmss(e.end),
+                e.end - e.start,
+                e.count,
+                e.peak_db,
+                mmss(e.peak_time),
+                e.baseline_at_peak
+            );
+        }
+        let transcribe_max = crate::models::AppConfig::default().transcribe_max;
+        println!("rango id  inicio-fin  score  peak  mean  base  [T=transcrito / C=candidato]");
+        for (i, c) in all.iter().enumerate() {
+            let mark = if i < transcribe_max {
+                "T"
+            } else if i < params.max_candidates {
+                "C"
+            } else {
+                "-"
+            };
+            println!(
+                "#{:<3} {} {}-{} {:>6.2} {:>6.1} {:>6.1} {:>6.1} {}",
+                i + 1,
+                mark,
+                mmss(c.start_sec),
+                mmss(c.end_sec),
+                c.score,
+                c.peak_db,
+                c.mean_db,
+                c.baseline_db,
+                if c.start_sec <= at && c.end_sec >= at {
+                    "<== cubre AT"
+                } else {
+                    ""
+                }
+            );
+        }
+        match all
+            .iter()
+            .position(|c| c.start_sec <= at && c.end_sec >= at)
+        {
+            Some(i) => println!(
+                "RESULTADO: AT={} cubierto por candidato rango #{} (transcrito={}, candidato={}); score={:.2}",
+                mmss(at),
+                i + 1,
+                i < transcribe_max,
+                i < params.max_candidates,
+                all[i].score
+            ),
+            None => println!("RESULTADO: ningun candidato cubre AT={}", mmss(at)),
+        }
+        println!("t(s)  mm:ss     dB  base  d-base  hot");
+        for w in &trace {
+            println!(
+                "{:>7.1} {:>5} {:>6.1} {:>6.1} {:>6.1} {}",
+                w.t0,
+                mmss(w.t0),
+                w.db,
+                w.baseline,
+                w.db - w.baseline,
+                if w.hot { "HOT" } else { "" }
+            );
+        }
     }
 
     #[test]

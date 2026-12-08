@@ -80,8 +80,15 @@ fn default_true() -> bool {
     true
 }
 
+fn zero_version() -> u32 {
+    0
+}
+
+/// Versión actual del esquema de configuración (para migraciones).
+pub const CONFIG_VERSION: u32 = 2;
+
 fn default_transcribe_max() -> usize {
-    15
+    30
 }
 
 fn default_transcription_language() -> String {
@@ -101,6 +108,9 @@ fn default_transcription_keywords() -> String {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Versión del esquema; 0 si el archivo es anterior a las migraciones.
+    #[serde(default = "zero_version")]
+    pub config_version: u32,
     pub provider: AiProvider,
     pub base_url: String,
     pub model: String,
@@ -140,6 +150,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         let provider = AiProvider::Groq;
         Self {
+            config_version: CONFIG_VERSION,
             provider,
             base_url: provider.default_base_url().to_string(),
             model: provider.default_model().to_string(),
@@ -171,6 +182,7 @@ impl fmt::Debug for AppConfig {
             "***"
         };
         f.debug_struct("AppConfig")
+            .field("config_version", &self.config_version)
             .field("provider", &self.provider)
             .field("base_url", &self.base_url)
             .field("model", &self.model)
@@ -215,12 +227,12 @@ impl Default for AnalysisParams {
             sample_rate: 8000,
             baseline_sec: 60.0,
             threshold_db: 6.0,
-            merge_gap_sec: 4.0,
-            pre_roll_sec: 8.0,
+            merge_gap_sec: 2.5,
+            pre_roll_sec: 5.0,
             post_roll_sec: 6.0,
             min_clip_sec: 15.0,
             max_clip_sec: 60.0,
-            max_candidates: 30,
+            max_candidates: 40,
         }
     }
 }

@@ -1,5 +1,6 @@
 //! Interfaz de usuario (egui).
 
+mod candidates;
 mod main_panel;
 mod results;
 mod review;
@@ -121,6 +122,8 @@ pub struct StreamClipperApp {
     saved_candidates: Vec<CandidateSegment>,
     /// Duración del video al que pertenecen `saved_candidates`.
     saved_duration: f64,
+    /// Estado de "momentos detectados" y del formulario de clip manual.
+    manual: candidates::ManualUi,
     chat_models: ModelList,
     transcription_models: ModelList,
 }
@@ -164,6 +167,7 @@ impl StreamClipperApp {
             preview_error: None,
             saved_candidates: Vec::new(),
             saved_duration: 0.0,
+            manual: candidates::ManualUi::default(),
             chat_models: ModelList::default(),
             transcription_models: ModelList::default(),
         };

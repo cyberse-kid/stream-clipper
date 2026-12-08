@@ -17,6 +17,7 @@ impl StreamClipperApp {
                     ui.add_space(8.0);
                     self.run_section(ui);
                     self.error_box(ui);
+                    self.tools_section(ui);
                     self.review_section(ui);
                     self.results_section(ui);
                     ui.add_space(8.0);
@@ -61,6 +62,7 @@ impl StreamClipperApp {
                         self.discard_review();
                         self.saved_candidates.clear();
                         self.saved_duration = 0.0;
+                        self.manual.show_candidates = false;
                         self.persist_config_quiet();
                     }
                 }
