@@ -4,14 +4,19 @@
 //! editor de clips de Twitch.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, Pos2, Rect, Vec2, pos2, vec2};
+use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, Vec2, pos2, vec2};
 
+use super::timeline::{self, BarState, Phase};
 use super::{StreamClipperApp, format_time};
 use crate::media::FfmpegPaths;
 use crate::media::frame::extract_frame_rgba_sized;
+use crate::media::player::{
+    Player, PlayerEvent, PlayerSpec, SEEK_DEBOUNCE, SeekMode, SeekWorker, Wake, debounce_ready,
+};
 use crate::models::{NormRect, OutputFormat, PortraitLayout};
 
 /// Resolución del fotograma del editor (se escala sin conservar el aspecto).
@@ -21,8 +26,9 @@ const EDIT_H: usize = 540;
 const MIN_RECT: f32 = 0.05;
 /// Lado (px) de las asas de las esquinas.
 const HANDLE: f32 = 12.0;
-/// Intervalo mínimo entre fotogramas extraídos al reproducir.
-const PLAY_STEP_SEC: f64 = 0.5;
+/// Salto de teclado (s) con ←/→ y con Mayús.
+const KEY_STEP: f64 = 1.0;
+const KEY_STEP_BIG: f64 = 5.0;
 const CYAN: Color32 = Color32::from_rgb(0, 220, 255);
 const PINK: Color32 = Color32::from_rgb(255, 80, 200);
 /// Webcam por defecto si se pasa a "Dividido" sin ninguna marcada.
@@ -264,9 +270,9 @@ struct Drag {
     ptr: Pos2,
 }
 
-/// Resultado del hilo de carga.
+/// Resultado del hilo de carga inicial (sonda + primer fotograma).
 struct Loaded {
-    /// Aspecto y duración de la fuente (solo en la primera carga).
+    /// Aspecto y duración de la fuente.
     probe: Option<(f32, Option<f64>)>,
     time: f64,
     frame: Result<Vec<u8>, String>,
@@ -286,18 +292,35 @@ pub(super) struct LayoutEditor {
     src_aspect: Option<f32>,
     layout: PortraitLayout,
     texture: Option<egui::TextureHandle>,
+    /// Carga inicial en curso.
     rx: Option<Receiver<Loaded>>,
     error: Option<String>,
+    /// Posición del cabezal (s del VOD).
     time: f64,
-    t_min: f64,
-    t_max: f64,
-    /// Tiempo pendiente de extraer cuando termine la carga en curso.
-    want_time: Option<f64>,
+    duration: Option<f64>,
+    /// Rango que cubre la barra.
+    view_min: f64,
+    view_max: f64,
+    /// Tramo del clip (entrada, salida); `None` en el editor global.
+    clip: Option<(f64, f64)>,
+    orig_clip: Option<(f64, f64)>,
+    max_clip_sec: f64,
     playing: bool,
-    last_tick: Option<Instant>,
+    repeat: bool,
+    player: Option<Player>,
+    seeker: Option<SeekWorker>,
+    wake: Option<Wake>,
+    /// Última petición de fotograma suelto y última aplicada.
+    seek_id: u64,
+    seek_shown: u64,
+    last_seek_req: Option<Instant>,
+    /// Instante arrastrado pendiente de pedir (debounce).
+    pending_seek: Option<f64>,
+    scrubbing: bool,
+    resume_after: bool,
+    bar: BarState,
+    goto_text: String,
     drag: Option<Drag>,
-    /// Tiempo inicial pedido al abrir (`None`: 1/3 de la duración).
-    first_time: Option<f64>,
 }
 
 enum Action {
@@ -310,7 +333,11 @@ enum Action {
 impl LayoutEditor {
     /// Hay trabajo pendiente (para repintar).
     pub(super) fn busy(&self) -> bool {
-        self.open && (self.rx.is_some() || self.playing || self.want_time.is_some())
+        self.open
+            && (self.rx.is_some()
+                || self.playing
+                || self.pending_seek.is_some()
+                || self.seek_id != self.seek_shown)
     }
 
     fn rect_of(&self, w: Which) -> Option<NormRect> {
@@ -342,10 +369,6 @@ impl LayoutEditor {
         self.layout = self.layout.normalized(self.aspect());
     }
 
-    fn request(&mut self, time: f64) {
-        self.want_time = Some(time.clamp(self.t_min, self.t_max.max(self.t_min)));
-    }
-
     /// Diseño por defecto con la webcam configurada; `split` fuerza webcam.
     fn default_layout(&self, split: bool) -> PortraitLayout {
         let a = self.aspect();
@@ -366,99 +389,274 @@ impl LayoutEditor {
         self.renormalize();
     }
 
-    /// Recoge el resultado del hilo y lanza la siguiente extracción.
+    // --- Reproducción y búsqueda -------------------------------------------
+
+    fn clamp_time(&self, t: f64) -> f64 {
+        t.max(self.view_min).min(self.view_max.max(self.view_min))
+    }
+
+    /// Inicio del rango reproducible (entrada del clip o inicio de la barra).
+    fn range_start(&self) -> f64 {
+        self.clip.map_or(self.view_min, |c| c.0)
+    }
+
+    /// Fin de la reproducción desde el cabezal actual.
+    fn play_end(&self) -> f64 {
+        match self.clip {
+            Some((_, b)) if self.time < b - 0.05 => b,
+            _ => self.view_max,
+        }
+    }
+
+    /// Detiene la reproducción (conserva el último fotograma y su tiempo).
+    fn pause(&mut self) {
+        if let Some(mut p) = self.player.take() {
+            p.stop();
+        }
+        self.playing = false;
+    }
+
+    /// Libera ffmpeg y los hilos al cerrar el editor.
+    fn shutdown(&mut self) {
+        self.pause();
+        self.seeker = None;
+        self.pending_seek = None;
+    }
+
+    fn play_from(&mut self, t: f64) {
+        self.time = self.clamp_time(t);
+        self.play();
+    }
+
+    fn play(&mut self) {
+        self.pause();
+        let Some(paths) = self.paths.clone() else {
+            return;
+        };
+        if self.time >= self.play_end() - 0.1 {
+            self.time = self.range_start();
+        }
+        self.pending_seek = None;
+        let spec = PlayerSpec {
+            paths,
+            input: self.input.clone(),
+            start: self.time,
+            end: Some(self.play_end()),
+            w: EDIT_W,
+            h: EDIT_H,
+        };
+        match Player::start(spec, self.wake.clone()) {
+            Ok(p) => {
+                self.player = Some(p);
+                self.playing = true;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        if self.playing {
+            self.pause();
+        } else {
+            self.play();
+        }
+    }
+
+    /// Pide un fotograma suelto (sustituye peticiones anteriores).
+    fn seek_to(&mut self, t: f64, mode: SeekMode) {
+        let Some(sk) = &self.seeker else { return };
+        self.seek_id += 1;
+        sk.request(self.seek_id, t, mode);
+        self.last_seek_req = Some(Instant::now());
+        self.pending_seek = None;
+    }
+
+    /// Mientras se arrastra: pide con debounce el fotograma rápido.
+    fn scrub_to(&mut self, t: f64) {
+        self.time = self.clamp_time(t);
+        if debounce_ready(self.last_seek_req.map(|i| i.elapsed()), SEEK_DEBOUNCE) {
+            self.seek_to(self.time, SeekMode::Fast);
+        } else {
+            self.pending_seek = Some(self.time);
+        }
+    }
+
+    /// Salta a `t`: si reproduce, continúa desde ahí; si no, fotograma exacto.
+    fn jump(&mut self, t: f64) {
+        let t = self.clamp_time(t);
+        if self.playing {
+            self.play_from(t);
+        } else {
+            self.time = t;
+            self.seek_to(t, SeekMode::Precise);
+        }
+    }
+
+    /// Muestra un fotograma RGBA en la textura del editor.
+    fn show_frame(&mut self, ctx: &egui::Context, rgba: &[u8]) {
+        if rgba.len() != EDIT_W * EDIT_H * 4 {
+            return;
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([EDIT_W, EDIT_H], rgba);
+        match &mut self.texture {
+            Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+            None => {
+                self.texture =
+                    Some(ctx.load_texture("layout_frame", img, egui::TextureOptions::LINEAR));
+            }
+        }
+    }
+
+    fn on_loaded(&mut self, ctx: &egui::Context, loaded: Loaded) {
+        if let Some((aspect, duration)) = loaded.probe {
+            self.src_aspect = Some(aspect);
+            let fallback = self
+                .clip
+                .map_or(3600.0, |c| c.1 + timeline::CLIP_MARGIN_SEC);
+            let dur = duration.unwrap_or(fallback.max(loaded.time));
+            self.duration = Some(dur);
+            let (a, b) = timeline::view_range(self.clip, dur);
+            self.view_min = a;
+            self.view_max = b;
+            self.layout = self
+                .start
+                .unwrap_or_else(|| self.default_layout(false))
+                .normalized(aspect);
+        }
+        self.time = self.clamp_time(loaded.time);
+        match loaded.frame {
+            Ok(rgba) => {
+                self.show_frame(ctx, &rgba);
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// Recoge cargas, fotogramas de reproducción y de búsqueda.
     fn pump(&mut self, ctx: &egui::Context) {
+        if self.wake.is_none() {
+            let c = ctx.clone();
+            self.wake = Some(Arc::new(move || c.request_repaint()));
+        }
         if let Some(rx) = &self.rx {
             match rx.try_recv() {
                 Ok(loaded) => {
                     self.rx = None;
-                    self.last_tick = Some(Instant::now());
-                    if let Some((aspect, duration)) = loaded.probe {
-                        self.src_aspect = Some(aspect);
-                        if self.target == Target::Global {
-                            self.t_min = 0.0;
-                            self.t_max = duration.unwrap_or(loaded.time).max(loaded.time);
-                        }
-                        self.layout = self
-                            .start
-                            .unwrap_or_else(|| self.default_layout(false))
-                            .normalized(aspect);
-                    }
-                    self.time = loaded.time;
-                    match loaded.frame {
-                        Ok(rgba) => {
-                            let img =
-                                egui::ColorImage::from_rgba_unmultiplied([EDIT_W, EDIT_H], &rgba);
-                            self.texture = Some(ctx.load_texture(
-                                "layout_frame",
-                                img,
-                                egui::TextureOptions::LINEAR,
-                            ));
-                            self.error = None;
-                        }
-                        Err(e) => {
-                            self.error = Some(e);
-                            self.playing = false;
-                        }
-                    }
+                    self.on_loaded(ctx, loaded);
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.rx = None;
-                    self.playing = false;
                     self.error = Some("Falló la extracción del fotograma.".into());
                 }
             }
         }
-        if self.rx.is_some() || self.src_aspect.is_none() {
+        if self.src_aspect.is_none() {
             return;
         }
-        // Reproducción: avanza en tiempo real extrayendo un fotograma cada
-        // ~0,5 s (o cuanto tarde la extracción).
-        if self.playing && self.want_time.is_none() {
-            let elapsed = self
-                .last_tick
-                .map_or(PLAY_STEP_SEC, |t| t.elapsed().as_secs_f64());
-            if elapsed >= PLAY_STEP_SEC {
-                let next = self.time + elapsed;
-                if next >= self.t_max {
-                    self.playing = false;
-                } else {
-                    self.request(next);
+        if self.seeker.is_none()
+            && let Some(paths) = self.paths.clone()
+        {
+            self.seeker = Some(SeekWorker::start(
+                paths,
+                self.input.clone(),
+                EDIT_W,
+                EDIT_H,
+                self.wake.clone(),
+            ));
+        }
+
+        // Reproducción: nos quedamos con el último fotograma recibido.
+        let mut last: Option<(f64, Vec<u8>)> = None;
+        let mut ended = false;
+        if let Some(p) = &self.player {
+            loop {
+                match p.try_recv() {
+                    Ok(PlayerEvent::Frame { time, rgba }) => last = Some((time, rgba)),
+                    Ok(PlayerEvent::Ended) => {
+                        ended = true;
+                        break;
+                    }
+                    Ok(PlayerEvent::Failed(e)) => {
+                        self.error = Some(e);
+                        ended = true;
+                        break;
+                    }
+                    Err(_) => break,
                 }
             }
         }
-        if let Some(t) = self.want_time.take() {
-            self.spawn(t, false);
+        if let Some((t, rgba)) = last {
+            self.time = t;
+            self.show_frame(ctx, &rgba);
+        }
+        if ended && self.player.is_some() {
+            let again = self.repeat && self.error.is_none();
+            self.pause();
+            if again {
+                self.play_from(self.range_start());
+            } else if self.error.is_none() {
+                // Fin del rango: el cabezal queda en el final.
+                self.time = self.time.max(self.play_end().min(self.view_max));
+            }
+        }
+
+        // Búsqueda: aplicamos el resultado más reciente (si no se reproduce).
+        let mut newest = None;
+        if let Some(sk) = &self.seeker {
+            while let Ok(r) = sk.try_recv() {
+                self.seek_shown = self.seek_shown.max(r.id);
+                newest = Some(r);
+            }
+        }
+        if let Some(r) = newest
+            && !self.playing
+        {
+            match r.frame {
+                Ok(rgba) => {
+                    self.show_frame(ctx, &rgba);
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        // Petición diferida del arrastre (debounce).
+        if let Some(t) = self.pending_seek {
+            if self.scrubbing
+                && debounce_ready(self.last_seek_req.map(|i| i.elapsed()), SEEK_DEBOUNCE)
+            {
+                self.seek_to(t, SeekMode::Fast);
+            } else if self.scrubbing {
+                ctx.request_repaint_after(SEEK_DEBOUNCE);
+            } else {
+                self.pending_seek = None;
+            }
         }
     }
 
-    fn spawn(&mut self, time: f64, probe: bool) {
+    /// Carga inicial: sonda del video y primer fotograma.
+    fn spawn(&mut self, time: Option<f64>) {
         let Some(paths) = self.paths.clone() else {
             return;
         };
         let input = self.input.clone();
-        let time_opt =
-            (!probe || self.target != Target::Global || self.first_time.is_some()).then_some(time);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let probed = if probe {
-                crate::media::ffmpeg::probe_video_size(&paths, &input)
-                    .map_err(|e| e.to_string())
-                    .map(|(w, h)| {
-                        let a = if h > 0 {
-                            w as f32 / h as f32
-                        } else {
-                            16.0 / 9.0
-                        };
-                        let d = crate::media::ffmpeg::probe_duration(&paths, &input)
-                            .ok()
-                            .filter(|d| d.is_finite() && *d > 0.0);
-                        (a, d)
-                    })
-            } else {
-                Ok((0.0, None))
-            };
+            let probed = crate::media::ffmpeg::probe_video_size(&paths, &input)
+                .map_err(|e| e.to_string())
+                .map(|(w, h)| {
+                    let a = if h > 0 {
+                        w as f32 / h as f32
+                    } else {
+                        16.0 / 9.0
+                    };
+                    let d = crate::media::ffmpeg::probe_duration(&paths, &input)
+                        .ok()
+                        .filter(|d| d.is_finite() && *d > 0.0);
+                    (a, d)
+                });
             let msg = match probed {
                 Err(e) => Loaded {
                     probe: None,
@@ -466,10 +664,10 @@ impl LayoutEditor {
                     frame: Err(e),
                 },
                 Ok((a, d)) => {
-                    let t = time_opt.or(d.map(|d| d / 3.0)).unwrap_or(0.0);
+                    let t = time.or(d.map(|d| d / 3.0)).unwrap_or(0.0);
                     let t = d.map_or(t, |d| t.min(d));
                     Loaded {
-                        probe: probe.then_some((a, d)),
+                        probe: Some((a, d)),
                         time: t,
                         frame: extract_frame_rgba_sized(&paths, &input, t, EDIT_W, EDIT_H)
                             .map_err(|e| e.to_string()),
@@ -501,14 +699,14 @@ impl StreamClipperApp {
         let (Some(paths), Some(input)) = (self.ffmpeg_paths.clone(), self.input.clone()) else {
             return;
         };
-        let (start, t_min, t_max, time, first_time) = match target {
+        let (start, clip, first_time) = match target {
             Target::Global => {
                 let first = self
                     .review
                     .iter()
                     .find(|c| c.selected)
                     .map(|c| (c.suggestion.start_sec + c.suggestion.end_sec) / 2.0);
-                (self.config.portrait_layout, 0.0, 0.0, first, first)
+                (self.config.portrait_layout, None, first)
             }
             Target::Clip(i) => {
                 let Some(c) = self.review.get(i) else {
@@ -517,9 +715,7 @@ impl StreamClipperApp {
                 let (a, b) = (c.suggestion.start_sec, c.suggestion.end_sec);
                 (
                     c.layout.or(self.config.portrait_layout),
-                    a,
-                    b,
-                    Some((a + b) / 2.0),
+                    Some((a, b)),
                     Some((a + b) / 2.0),
                 )
             }
@@ -531,12 +727,15 @@ impl StreamClipperApp {
             input,
             start,
             cfg_cam: self.config.webcam_rect,
-            t_min,
-            t_max,
-            first_time,
+            clip,
+            orig_clip: clip,
+            max_clip_sec: self.config.analysis.max_clip_sec,
+            // Hasta conocer la duración, la barra cubre el clip con margen.
+            view_min: clip.map_or(0.0, |c| (c.0 - timeline::CLIP_MARGIN_SEC).max(0.0)),
+            view_max: clip.map_or(1.0, |c| c.1 + timeline::CLIP_MARGIN_SEC),
             ..LayoutEditor::default()
         };
-        ed.spawn(time.unwrap_or(0.0), true);
+        ed.spawn(first_time);
         self.layout_editor = ed;
     }
 
@@ -578,6 +777,7 @@ impl StreamClipperApp {
                         if let Some(c) = self.review.get_mut(i) {
                             c.layout = Some(layout);
                         }
+                        self.apply_clip_times(i, &ed);
                     }
                 }
                 ed.open = false;
@@ -587,11 +787,31 @@ impl StreamClipperApp {
                 for c in &mut self.review {
                     c.layout = Some(layout);
                 }
+                if let Target::Clip(i) = ed.target {
+                    self.apply_clip_times(i, &ed);
+                }
                 self.set_global_layout(layout);
                 ed.open = false;
             }
         }
+        if !ed.open {
+            ed.shutdown();
+        }
         self.layout_editor = ed;
+    }
+
+    /// Aplica al clip `i` el nuevo inicio/fin elegido con las asas.
+    fn apply_clip_times(&mut self, i: usize, ed: &LayoutEditor) {
+        let (Some((a, b)), Some(orig)) = (ed.clip, ed.orig_clip) else {
+            return;
+        };
+        if (a, b) == orig || b - a < timeline::MIN_CLIP_SEC - 1e-6 {
+            return;
+        }
+        if let Some(c) = self.review.get_mut(i) {
+            c.suggestion.start_sec = a;
+            c.suggestion.end_sec = b;
+        }
     }
 
     /// Guarda el diseño global (y mantiene `webcam_rect` coherente).
@@ -644,8 +864,10 @@ fn editor_contents(ui: &mut egui::Ui, ed: &mut LayoutEditor) -> Action {
         return action;
     };
 
+    handle_keys(ui.ctx(), ed);
+
     let avail = ui.available_size();
-    let main_h = (avail.y - 150.0).max(200.0);
+    let main_h = (avail.y - 215.0).max(200.0);
     let preview_w = (main_h * 9.0 / 16.0).min(avail.x * 0.4);
     let preview_h = preview_w * 16.0 / 9.0;
     let left_w = (avail.x - preview_w - 24.0).max(120.0);
@@ -710,41 +932,149 @@ fn editor_contents(ui: &mut egui::Ui, ed: &mut LayoutEditor) -> Action {
     action
 }
 
+/// Atajos: Espacio = play/pausa, ←/→ = ±1 s (±5 s con Mayús). Solo con la
+/// ventana en primer plano y sin escribir en un campo de texto.
+fn handle_keys(ctx: &egui::Context, ed: &mut LayoutEditor) {
+    let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+    if !focused || ctx.text_edit_focused() {
+        return;
+    }
+    let (space, back, fwd, back_big, fwd_big) = ctx.input_mut(|i| {
+        (
+            i.consume_key(Modifiers::NONE, Key::Space),
+            i.consume_key(Modifiers::NONE, Key::ArrowLeft),
+            i.consume_key(Modifiers::NONE, Key::ArrowRight),
+            i.consume_key(Modifiers::SHIFT, Key::ArrowLeft),
+            i.consume_key(Modifiers::SHIFT, Key::ArrowRight),
+        )
+    });
+    if space {
+        ed.toggle_play();
+    }
+    let delta = match (back, fwd, back_big, fwd_big) {
+        (true, ..) => -KEY_STEP,
+        (_, true, ..) => KEY_STEP,
+        (_, _, true, _) => -KEY_STEP_BIG,
+        (_, _, _, true) => KEY_STEP_BIG,
+        _ => return,
+    };
+    let t = timeline::step_time(ed.time, delta, ed.view_min, ed.view_max);
+    ed.jump(t);
+}
+
+/// Tiempo con signo relativo al clip (`-00:05` antes de la entrada).
+fn format_rel(sec: f64) -> String {
+    if sec < 0.0 {
+        format!("-{}", format_time(-sec))
+    } else {
+        format_time(sec)
+    }
+}
+
 fn time_bar(ui: &mut egui::Ui, ed: &mut LayoutEditor) {
     ui.horizontal(|ui| {
         let play = if ed.playing { "⏸" } else { "▶" };
+        let big =
+            egui::Button::new(egui::RichText::new(play).size(18.0)).min_size(vec2(40.0, 28.0));
         if ui
-            .button(play)
-            .on_hover_text("Reproducir: actualiza el fotograma cada ~0,5 s")
+            .add(big)
+            .on_hover_text(
+                "Reproducir / pausar (Espacio). Sin audio: sirve para encuadrar.
+                 ←/→ avanzan o retroceden 1 s (Mayús: 5 s).",
+            )
             .clicked()
         {
-            ed.playing = !ed.playing;
-            ed.last_tick = Some(Instant::now());
+            ed.toggle_play();
         }
-        let hi = ed.t_max.max(ed.t_min + 0.1);
-        let mut t = ed.time.clamp(ed.t_min, hi);
-        ui.spacing_mut().slider_width = (ui.available_width() - 250.0).max(80.0);
-        let resp = ui.add(
-            egui::Slider::new(&mut t, ed.t_min..=hi)
-                .show_value(true)
-                .custom_formatter(|v, _| format_time(v)),
+        ui.checkbox(&mut ed.repeat, "Repetir")
+            .on_hover_text("Vuelve al inicio del clip al llegar al final");
+        ui.separator();
+        match ed.clip {
+            Some((a, b)) => {
+                ui.monospace(format!(
+                    "VOD {} / {}   ·   Clip {} / {}",
+                    format_time(ed.time),
+                    format_time(ed.duration.unwrap_or(ed.view_max)),
+                    format_rel(ed.time - a),
+                    format_time(b - a),
+                ));
+            }
+            None => {
+                ui.monospace(format!(
+                    "{} / {}",
+                    format_time(ed.time),
+                    format_time(ed.duration.unwrap_or(ed.view_max)),
+                ));
+            }
+        }
+        ui.separator();
+        ui.label("Ir a");
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut ed.goto_text)
+                .desired_width(64.0)
+                .hint_text("mm:ss"),
         );
-        ed.time = t;
-        // Debounce: extrae al soltar (o al cambiar con teclado/clic).
-        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-            ed.playing = false;
-            ed.request(t);
+        let go = ui.button("Ir").clicked();
+        if go || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+            match timeline::parse_time(&ed.goto_text) {
+                Some(t) => {
+                    ed.error = None;
+                    ed.jump(t);
+                }
+                None => {
+                    ed.error = Some("Tiempo no válido: usa ss, mm:ss o h:mm:ss.".into());
+                }
+            }
         }
-        if ui
-            .add_enabled(ed.rx.is_none(), egui::Button::new("Ver fotograma"))
-            .clicked()
-        {
-            ed.request(t);
-        }
-        if ed.rx.is_some() {
+        if ed.seek_id != ed.seek_shown {
             ui.spinner();
         }
     });
+
+    let model = timeline::Model {
+        view_min: ed.view_min,
+        view_max: ed.view_max,
+        time: ed.time,
+        clip: ed.clip,
+    };
+    let out = timeline::timeline_bar(ui, &mut ed.bar, &model);
+    if let Some(c) = out.clip {
+        ed.clip = Some(c);
+    }
+    if let Some(t) = out.time {
+        match out.phase {
+            Phase::Idle => {}
+            Phase::Click => ed.jump(t),
+            Phase::DragStart => {
+                ed.resume_after = ed.playing;
+                ed.pause();
+                ed.scrubbing = true;
+                ed.scrub_to(t);
+            }
+            Phase::Drag => ed.scrub_to(t),
+            Phase::DragEnd => {
+                ed.scrubbing = false;
+                let resume = std::mem::take(&mut ed.resume_after);
+                if resume {
+                    ed.play_from(t);
+                } else {
+                    ed.time = ed.clamp_time(t);
+                    ed.seek_to(ed.time, SeekMode::Precise);
+                }
+            }
+        }
+    }
+    if let Some((a, b)) = ed.clip {
+        if let Some(w) = timeline::length_warning(b - a, ed.max_clip_sec) {
+            ui.colored_label(egui::Color32::from_rgb(230, 170, 60), format!("⚠ {w}"));
+        } else {
+            ui.weak(format!(
+                "Arrastra las asas de la barra para recortar el clip ({}–{}).",
+                format_time(a),
+                format_time(b)
+            ));
+        }
+    }
 }
 
 /// Izquierda: fotograma con los rectángulos de juego y webcam editables.

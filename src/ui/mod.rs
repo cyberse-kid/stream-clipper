@@ -6,6 +6,7 @@ mod main_panel;
 mod results;
 mod review;
 mod settings;
+mod timeline;
 mod webcam;
 
 use std::collections::VecDeque;
