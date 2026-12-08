@@ -5,6 +5,7 @@ pub mod audio;
 pub mod encode;
 pub mod export;
 pub mod ffmpeg;
+pub mod frame;
 pub mod preview;
 pub mod summary;
 

@@ -31,6 +31,8 @@ target\release\stream-clipper.exe
 5. En **Exportar**, elige el **Formato**:
    - **Original (16:9)**: para YouTube.
    - **Vertical 9:16 – recorte al centro** / **Vertical 9:16 – fondo desenfocado**: para TikTok, Shorts y Reels. El fondo desenfocado es lo recomendado para juegos. El vertical siempre recodifica, así que tarda más.
+   - **Vertical 9:16 – estilo Twitch (webcam arriba)**: el juego recortado al centro a pantalla completa y tu webcam encima, arriba (como los clips de Twitch). **Vertical 9:16 – webcam arriba + juego completo**: webcam arriba y el juego entero (16:9) debajo sobre un fondo desenfocado; útil si la acción se sale del centro. Con la casilla **Ocultar la webcam dentro del juego** se tapa la webcam que aparece en el propio juego para que tu cara no salga dos veces.
+   - Para los dos formatos con webcam, pulsa **Configurar webcam…** (en Configuración o junto al formato; hace falta tener elegido un video): se muestra un fotograma, **arrastra un rectángulo** sobre tu webcam y pulsa **Guardar**. Con **Otro fotograma** (y el control de posición) puedes ver otro instante; **Borrar** quita la zona guardada. Sin webcam marcada, el estilo Twitch se exporta como recorte central y el de juego completo como fondo desenfocado (se avisa en el Registro).
 6. Marca **Clips sueltos** (un archivo por clip) y/o **Video resumen para YouTube** (un único video que une los clips elegidos con fundidos).
 7. Pulsa **Exportar N clips**.
 

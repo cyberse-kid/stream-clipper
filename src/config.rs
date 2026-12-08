@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::models::{AiProvider, AnalysisParams, AppConfig, CONFIG_VERSION};
+use crate::models::{AiProvider, AnalysisParams, AppConfig, CONFIG_VERSION, MAX_CLIPS_LIMIT};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -124,8 +124,10 @@ pub fn validate(cfg: &AppConfig) -> Result<(), String> {
     if cfg.model.trim().is_empty() {
         return Err("El modelo no puede estar vacío.".into());
     }
-    if !(1..=30).contains(&cfg.max_clips) {
-        return Err("El máximo de clips debe estar entre 1 y 30.".into());
+    if !(1..=MAX_CLIPS_LIMIT).contains(&cfg.max_clips) {
+        return Err(format!(
+            "El máximo de clips debe estar entre 1 y {MAX_CLIPS_LIMIT}."
+        ));
     }
     let a = &cfg.analysis;
     if !(a.window_sec.is_finite() && a.window_sec > 0.0 && a.window_sec <= 5.0) {
@@ -146,8 +148,8 @@ pub fn validate(cfg: &AppConfig) -> Result<(), String> {
     if a.max_clip_sec > 300.0 {
         return Err("La duración máxima del clip no puede superar 300 s.".into());
     }
-    if !(1..=100).contains(&a.max_candidates) {
-        return Err("El máximo de candidatos debe estar entre 1 y 100.".into());
+    if !(1..=200).contains(&a.max_candidates) {
+        return Err("El máximo de candidatos debe estar entre 1 y 200.".into());
     }
     if cfg.transcribe {
         if cfg.transcription_model.trim().is_empty() {
@@ -163,6 +165,19 @@ pub fn validate(cfg: &AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_player_defaults_and_roundtrips() {
+        let cfg: AppConfig = toml::from_str("max_clips = 3").unwrap();
+        assert_eq!(cfg.preview_player, crate::models::PreviewPlayer::Windows);
+        let cfg = AppConfig {
+            preview_player: crate::models::PreviewPlayer::Ffplay,
+            ..AppConfig::default()
+        };
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.preview_player, crate::models::PreviewPlayer::Ffplay);
+    }
 
     fn valid() -> AppConfig {
         AppConfig {
@@ -246,6 +261,30 @@ mod tests {
         assert_eq!(cfg.transcription_language, "es");
         assert_eq!(cfg.transcribe_max, 30);
         assert!(cfg.transcription_keywords.contains("pentakill"));
+        assert_eq!(cfg.webcam_rect, None);
+        assert!(cfg.hide_webcam_in_gameplay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webcam_rect_roundtrips() {
+        let dir = tmp_dir("webcam");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let cfg = AppConfig {
+            webcam_rect: Some(crate::models::NormRect::new(0.725, 0.743, 0.275, 0.257)),
+            hide_webcam_in_gameplay: false,
+            output_format: crate::models::OutputFormat::VerticalWebcam,
+            ..AppConfig::default()
+        };
+        save_to(&path, &cfg).unwrap();
+        let back = load_from(&path).unwrap();
+        assert_eq!(back.webcam_rect, cfg.webcam_rect);
+        assert!(!back.hide_webcam_in_gameplay);
+        assert_eq!(
+            back.output_format,
+            crate::models::OutputFormat::VerticalWebcam
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -335,8 +374,12 @@ pre_roll_sec = 8.0
         let mut c = valid();
         c.max_clips = 0;
         assert!(validate(&c).is_err());
-        c.max_clips = 31;
+        c.max_clips = 41;
         assert!(validate(&c).is_err());
+        c.max_clips = 40;
+        assert!(validate(&c).is_ok());
+        c.max_clips = 1;
+        assert!(validate(&c).is_ok());
         let mut c = valid();
         c.analysis.window_sec = 0.0;
         assert!(validate(&c).is_err());
@@ -360,7 +403,7 @@ pre_roll_sec = 8.0
         let mut c = valid();
         c.analysis.max_candidates = 0;
         assert!(validate(&c).is_err());
-        c.analysis.max_candidates = 101;
+        c.analysis.max_candidates = 201;
         assert!(validate(&c).is_err());
         let mut c = valid();
         c.transcription_model = " ".into();

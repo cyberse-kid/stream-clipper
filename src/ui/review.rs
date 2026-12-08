@@ -15,10 +15,12 @@ use crate::pipeline;
 /// Máximo de caracteres del título editable.
 pub(super) const MAX_TITLE: usize = 80;
 
-const FORMATS: [OutputFormat; 3] = [
+const FORMATS: [OutputFormat; 5] = [
     OutputFormat::Original,
     OutputFormat::VerticalCrop,
     OutputFormat::VerticalBlur,
+    OutputFormat::VerticalWebcam,
+    OutputFormat::VerticalWebcamFull,
 ];
 
 impl StreamClipperApp {
@@ -56,7 +58,12 @@ impl StreamClipperApp {
         });
         ui.add_space(4.0);
 
-        let can_preview = self.ffmpeg_paths.as_ref().is_some_and(preview::can_preview);
+        let player = self.config.preview_player;
+        let can_preview = self
+            .ffmpeg_paths
+            .as_ref()
+            .is_some_and(|p| preview::can_preview(p, player));
+        let preview_busy = self.preview_busy;
         let mut preview_idx: Option<usize> = None;
         for (i, clip) in self.review.iter_mut().enumerate() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -78,7 +85,8 @@ impl StreamClipperApp {
                         format_time(s.end_sec),
                         format_time(s.end_sec - s.start_sec)
                     ));
-                    let btn = ui.add_enabled(can_preview, egui::Button::new("▶ Vista previa"));
+                    let enabled = can_preview && preview_busy.is_none();
+                    let btn = ui.add_enabled(enabled, egui::Button::new("▶ Vista previa"));
                     let btn = if can_preview {
                         btn
                     } else {
@@ -86,6 +94,10 @@ impl StreamClipperApp {
                     };
                     if btn.clicked() {
                         preview_idx = Some(i);
+                    }
+                    if preview_busy == Some(i) {
+                        ui.spinner();
+                        ui.label("Preparando vista previa…");
                     }
                 });
                 ui.add(
@@ -99,12 +111,25 @@ impl StreamClipperApp {
             if let (Some(paths), Some(input), Some(clip)) =
                 (&self.ffmpeg_paths, &self.input, self.review.get(i))
             {
-                let s = &clip.suggestion;
-                if let Err(e) =
-                    preview::play_segment(paths, input, s.start_sec, s.end_sec, &s.title)
-                {
-                    self.preview_error = Some(format!("No se pudo abrir la vista previa: {e}"));
-                }
+                // El recorte puede tardar: se hace en un hilo.
+                let (tx, rx) = mpsc::channel();
+                let paths = paths.clone();
+                let input = input.clone();
+                let s = clip.suggestion.clone();
+                std::thread::spawn(move || {
+                    let res = preview::open_preview(
+                        &paths,
+                        player,
+                        &input,
+                        s.start_sec,
+                        s.end_sec,
+                        &s.title,
+                    )
+                    .map_err(|e| format!("No se pudo abrir la vista previa: {e}"));
+                    let _ = tx.send(res);
+                });
+                self.preview_rx = Some(rx);
+                self.preview_busy = Some(i);
             }
         }
         if let Some(e) = &self.preview_error {
@@ -132,6 +157,12 @@ impl StreamClipperApp {
             .small()
             .weak(),
         );
+        if matches!(
+            self.config.output_format,
+            OutputFormat::VerticalWebcam | OutputFormat::VerticalWebcamFull
+        ) {
+            self.webcam_controls(ui);
+        }
         ui.checkbox(&mut self.config.export_individual, "Clips sueltos");
         ui.checkbox(&mut self.config.make_summary, "Video resumen para YouTube");
         if self.config.output_format.is_vertical() {

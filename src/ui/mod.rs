@@ -5,6 +5,7 @@ mod main_panel;
 mod results;
 mod review;
 mod settings;
+mod webcam;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -118,6 +119,9 @@ pub struct StreamClipperApp {
     summary: Option<PathBuf>,
     /// Error de la última vista previa.
     preview_error: Option<String>,
+    /// Clip cuya vista previa se está preparando y canal del resultado.
+    preview_busy: Option<usize>,
+    preview_rx: Option<Receiver<Result<(), String>>>,
     /// Candidatos (con transcripciones) del video actual, para reintentar la IA.
     saved_candidates: Vec<CandidateSegment>,
     /// Duración del video al que pertenecen `saved_candidates`.
@@ -126,6 +130,8 @@ pub struct StreamClipperApp {
     manual: candidates::ManualUi,
     chat_models: ModelList,
     transcription_models: ModelList,
+    /// Ventana "Configurar webcam".
+    webcam: webcam::WebcamUi,
 }
 
 impl StreamClipperApp {
@@ -165,13 +171,18 @@ impl StreamClipperApp {
             review: Vec::new(),
             summary: None,
             preview_error: None,
+            preview_busy: None,
+            preview_rx: None,
             saved_candidates: Vec::new(),
             saved_duration: 0.0,
             manual: candidates::ManualUi::default(),
             chat_models: ModelList::default(),
             transcription_models: ModelList::default(),
+            webcam: webcam::WebcamUi::default(),
         };
         app.check_ffmpeg();
+        // Restos de vistas previas de ejecuciones anteriores (best effort, en un hilo).
+        std::thread::spawn(media::preview::cleanup_stale);
         app
     }
 
@@ -307,10 +318,10 @@ impl StreamClipperApp {
 
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let req = AnalysisRequest {
-            input,
-            config: self.config.clone(),
-        };
+        let mut config = self.config.clone();
+        // Para poder obtener max_clips clips hacen falta al menos tantos candidatos.
+        config.analysis.max_candidates = effective_max_candidates(&config);
+        let req = AnalysisRequest { input, config };
         let handle = pipeline::spawn_analysis(req, tx, Arc::clone(&cancel));
         self.job = Some(Job { rx, cancel, handle });
         self.push_log("Trabajo iniciado.");
@@ -358,6 +369,26 @@ impl StreamClipperApp {
                     self.conn_test = Some(ConnTest::Failed("La prueba falló.".to_string()));
                     self.conn_rx = None;
                 }
+            }
+        }
+
+        if let Some(rx) = &self.preview_rx {
+            let done = match rx.try_recv() {
+                Ok(res) => {
+                    if let Err(e) = res {
+                        self.preview_error = Some(e);
+                    }
+                    true
+                }
+                Err(TryRecvError::Empty) => false,
+                Err(TryRecvError::Disconnected) => {
+                    self.preview_error = Some("La vista previa falló.".to_string());
+                    true
+                }
+            };
+            if done {
+                self.preview_rx = None;
+                self.preview_busy = None;
             }
         }
 
@@ -491,11 +522,14 @@ impl eframe::App for StreamClipperApp {
         self.top_bar(ui);
         self.settings_panel(ui);
         self.central_panel(ui);
+        self.webcam_window(ui.ctx());
 
         // Solo repintamos periódicamente mientras haya trabajo pendiente.
         if self.is_running()
             || self.ffmpeg_rx.is_some()
             || self.conn_rx.is_some()
+            || self.preview_rx.is_some()
+            || self.webcam.loading()
             || self.chat_models.loading()
             || self.transcription_models.loading()
         {
@@ -504,6 +538,7 @@ impl eframe::App for StreamClipperApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        media::preview::cleanup_own();
         if let Some(job) = self.job.take() {
             job.cancel.store(true, Ordering::Relaxed);
             // Espera breve para que el hilo mate los ffmpeg hijos.
@@ -548,6 +583,11 @@ impl StreamClipperApp {
     }
 }
 
+/// Candidatos a conservar al analizar: nunca menos que `max_clips`.
+fn effective_max_candidates(cfg: &AppConfig) -> usize {
+    cfg.analysis.max_candidates.max(cfg.max_clips as usize)
+}
+
 /// Abre un proceso del explorador sin esperar; devuelve un error legible si falla.
 fn spawn_explorer(args: &[String]) -> Result<(), String> {
     Command::new("explorer")
@@ -576,7 +616,18 @@ fn format_time(sec: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_time;
+    use super::{effective_max_candidates, format_time};
+    use crate::models::AppConfig;
+
+    #[test]
+    fn candidates_cover_max_clips() {
+        let mut c = AppConfig::default();
+        c.analysis.max_candidates = 10;
+        c.max_clips = 40;
+        assert_eq!(effective_max_candidates(&c), 40);
+        c.analysis.max_candidates = 60;
+        assert_eq!(effective_max_candidates(&c), 60);
+    }
 
     #[test]
     fn formats_minutes() {

@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::export::vertical_graph;
+use super::export::{VerticalOpts, vertical_graph};
 use super::{FfmpegPaths, MediaError, drain_stderr, hidden_command, join_stderr};
 use crate::models::OutputFormat;
 
@@ -220,11 +220,16 @@ pub(crate) fn run_child(
 /// `-filter_complex` común a clips y tramos: normaliza fps (primero, así los
 /// filtros caros procesan menos fotogramas), aplica el formato y los fundidos
 /// cortos. Salidas: `[vout]` y, si hay audio, `[aout]`.
-pub(crate) fn clip_filter(format: OutputFormat, duration: f64, has_audio: bool) -> String {
+pub(crate) fn clip_filter(
+    format: OutputFormat,
+    vertical: VerticalOpts,
+    duration: f64,
+    has_audio: bool,
+) -> String {
     let fade = FADE_SEC.min(duration / 3.0);
     let out_start = (duration - fade).max(0.0);
     let fades = format!("fade=t=in:st=0:d={fade:.3},fade=t=out:st={out_start:.3}:d={fade:.3}");
-    let mut g = match vertical_graph(format, "vf", "v", "vn") {
+    let mut g = match vertical_graph(format, vertical, "vf", "v", "vn") {
         Some(v) => format!("[0:v]fps={OUT_FPS}[vf];{v};[vn]{fades}[vout]"),
         None => {
             format!("[0:v]fps={OUT_FPS},scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,{fades}[vout]")
@@ -243,12 +248,13 @@ pub(crate) fn clip_filter(format: OutputFormat, duration: f64, has_audio: bool) 
 pub(crate) fn encode_args(
     enc: Encoder,
     format: OutputFormat,
+    vertical: VerticalOpts,
     duration: f64,
     has_audio: bool,
 ) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "-filter_complex".into(),
-        clip_filter(format, duration, has_audio),
+        clip_filter(format, vertical, duration, has_audio),
         "-map".into(),
         "[vout]".into(),
     ];
@@ -278,6 +284,7 @@ pub(crate) struct Render<'a> {
     pub start: f64,
     pub duration: f64,
     pub format: OutputFormat,
+    pub vertical: VerticalOpts,
     pub has_audio: bool,
     pub use_gpu: bool,
     pub out: &'a Path,
@@ -308,7 +315,13 @@ fn run_once(
     .arg(job.input)
     .arg("-t")
     .arg(format!("{:.3}", job.duration))
-    .args(encode_args(enc, job.format, job.duration, job.has_audio))
+    .args(encode_args(
+        enc,
+        job.format,
+        job.vertical,
+        job.duration,
+        job.has_audio,
+    ))
     .arg("-y")
     .arg(job.out);
     run_child(cmd, cancel, job.out, Some(on_secs))
@@ -353,27 +366,47 @@ mod tests {
 
     #[test]
     fn filter_shapes() {
-        let g = clip_filter(OutputFormat::Original, 2.0, true);
+        let g = clip_filter(OutputFormat::Original, VerticalOpts::default(), 2.0, true);
         assert!(g.starts_with("[0:v]fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,fade=t=in"));
         assert!(g.contains("[0:a:0]aresample=48000"));
         assert!(g.ends_with("[aout]"));
-        let g = clip_filter(OutputFormat::VerticalBlur, 30.0, false);
+        let g = clip_filter(
+            OutputFormat::VerticalBlur,
+            VerticalOpts::default(),
+            30.0,
+            false,
+        );
         assert!(g.starts_with("[0:v]fps=30[vf];[vf]split=2"));
         assert!(g.contains("fade=t=out:st=29.750:d=0.250"));
         assert!(g.ends_with("[vout]"));
         // Clips muy cortos: el fundido se limita a 1/3 de la duración.
-        assert!(clip_filter(OutputFormat::Original, 0.6, false).contains("d=0.200"));
+        assert!(
+            clip_filter(OutputFormat::Original, VerticalOpts::default(), 0.6, false)
+                .contains("d=0.200")
+        );
     }
 
     #[test]
     fn encoder_args_are_consistent() {
         for enc in [Encoder::Libx264, Encoder::Nvenc, Encoder::Qsv, Encoder::Amf] {
-            let a = encode_args(enc, OutputFormat::VerticalBlur, 10.0, true);
+            let a = encode_args(
+                enc,
+                OutputFormat::VerticalBlur,
+                VerticalOpts::default(),
+                10.0,
+                true,
+            );
             assert!(a.contains(&enc.name().to_string()));
             assert!(a.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
             assert!(a.windows(2).any(|w| w == ["-ar", "48000"]));
         }
-        let a = encode_args(Encoder::Libx264, OutputFormat::Original, 10.0, false);
+        let a = encode_args(
+            Encoder::Libx264,
+            OutputFormat::Original,
+            VerticalOpts::default(),
+            10.0,
+            false,
+        );
         assert!(!a.contains(&"-c:a".to_string()));
     }
 }

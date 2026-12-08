@@ -579,8 +579,9 @@ fn parse_suggestions(
             reason: as_text(item.get("reason")),
         });
     }
-    out.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    // Se respeta el orden de la IA (por relevancia) al recortar al máximo.
     out.truncate(cfg.max_clips as usize);
+    out.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     if out.is_empty() {
         return Err(AiError::BadResponse(
             "la IA no propuso ningún clip válido".into(),
@@ -670,6 +671,33 @@ mod tests {
         let r = parse_suggestions(&json, 1000.0, &c).unwrap();
         assert_eq!(r.len(), 2);
         assert_eq!(r[0].title.chars().count(), 80);
+    }
+
+    fn many_clips_json(n: usize) -> String {
+        let items: Vec<String> = (0..n)
+            .map(|i| {
+                let s = i * 100;
+                format!(r#"{{"start_sec":{s},"end_sec":{},"title":"c{i}"}}"#, s + 20)
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    }
+
+    #[test]
+    fn forty_clips_are_kept() {
+        let mut c = cfg();
+        c.max_clips = 40;
+        let r = parse_suggestions(&many_clips_json(40), 100_000.0, &c).unwrap();
+        assert_eq!(r.len(), 40);
+        // Más de lo permitido: se recorta al máximo conservando el orden de la IA.
+        let r = parse_suggestions(&many_clips_json(45), 100_000.0, &c).unwrap();
+        assert_eq!(r.len(), 40);
+        assert_eq!(r[39].title, "c39");
+    }
+
+    #[test]
+    fn prompt_has_no_fixed_clip_limit() {
+        assert!(SYSTEM_PROMPT.contains("hasta max_clips"));
     }
 
     #[test]

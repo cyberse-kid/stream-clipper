@@ -57,6 +57,10 @@ pub enum OutputFormat {
     VerticalCrop,
     /// 9:16 con el video completo sobre un fondo desenfocado.
     VerticalBlur,
+    /// 9:16 estilo Twitch: recorte central del juego y la webcam encima, arriba.
+    VerticalWebcam,
+    /// 9:16 con la webcam arriba y el juego completo (16:9) debajo, fondo desenfocado.
+    VerticalWebcamFull,
 }
 
 impl OutputFormat {
@@ -65,16 +69,83 @@ impl OutputFormat {
             OutputFormat::Original => "Original (16:9)",
             OutputFormat::VerticalCrop => "Vertical 9:16 – recorte al centro",
             OutputFormat::VerticalBlur => "Vertical 9:16 – fondo desenfocado",
+            OutputFormat::VerticalWebcam => "Vertical 9:16 – estilo Twitch (webcam arriba)",
+            OutputFormat::VerticalWebcamFull => "Vertical 9:16 – webcam arriba + juego completo",
         }
     }
 
     pub fn is_vertical(&self) -> bool {
         matches!(
             self,
-            OutputFormat::VerticalCrop | OutputFormat::VerticalBlur
+            OutputFormat::VerticalCrop
+                | OutputFormat::VerticalBlur
+                | OutputFormat::VerticalWebcam
+                | OutputFormat::VerticalWebcamFull
         )
     }
 }
+
+/// Rectángulo normalizado (0..1) respecto al fotograma completo.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NormRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl NormRect {
+    /// Tamaño mínimo (fracción del fotograma) para considerarlo un rectángulo útil.
+    pub const MIN_SIZE: f32 = 0.02;
+
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Recorta el rectángulo al fotograma. `None` si algún valor no es finito
+    /// o si el resultado es más pequeño que `MIN_SIZE` en alguna dimensión.
+    pub fn clamped(self) -> Option<Self> {
+        if ![self.x, self.y, self.w, self.h]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let x0 = self.x.clamp(0.0, 1.0);
+        let y0 = self.y.clamp(0.0, 1.0);
+        let x1 = (self.x + self.w).clamp(0.0, 1.0);
+        let y1 = (self.y + self.h).clamp(0.0, 1.0);
+        let r = Self {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        };
+        (r.w >= Self::MIN_SIZE && r.h >= Self::MIN_SIZE).then_some(r)
+    }
+}
+
+/// Reproductor usado por "Vista previa".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PreviewPlayer {
+    /// Reproductor predeterminado de Windows (con barra, pausa y avance).
+    #[default]
+    Windows,
+    /// ffplay: rápido pero sin barra de progreso.
+    Ffplay,
+}
+
+impl PreviewPlayer {
+    pub fn label(&self) -> &'static str {
+        match self {
+            PreviewPlayer::Windows => "Reproductor de Windows (con barra)",
+            PreviewPlayer::Ffplay => "ffplay (rápido, sin barra)",
+        }
+    }
+}
+
+/// Máximo de clips que se puede pedir a la IA.
+pub const MAX_CLIPS_LIMIT: u32 = 40;
 
 fn default_true() -> bool {
     true
@@ -144,6 +215,15 @@ pub struct AppConfig {
     /// Palabras clave que se pasan como `prompt` para ayudar al reconocimiento.
     #[serde(default = "default_transcription_keywords")]
     pub transcription_keywords: String,
+    /// Reproductor de la vista previa de clips.
+    #[serde(default)]
+    pub preview_player: PreviewPlayer,
+    /// Zona de la webcam dentro del fotograma (para el formato con webcam).
+    #[serde(default)]
+    pub webcam_rect: Option<NormRect>,
+    /// Tapar la webcam dentro del juego para que la cara no salga dos veces.
+    #[serde(default = "default_true")]
+    pub hide_webcam_in_gameplay: bool,
 }
 
 impl Default for AppConfig {
@@ -170,6 +250,9 @@ impl Default for AppConfig {
             transcription_language: default_transcription_language(),
             transcribe_max: default_transcribe_max(),
             transcription_keywords: default_transcription_keywords(),
+            preview_player: PreviewPlayer::default(),
+            webcam_rect: None,
+            hide_webcam_in_gameplay: true,
         }
     }
 }
@@ -201,6 +284,9 @@ impl fmt::Debug for AppConfig {
             .field("transcription_model", &self.transcription_model)
             .field("transcription_language", &self.transcription_language)
             .field("transcribe_max", &self.transcribe_max)
+            .field("preview_player", &self.preview_player)
+            .field("webcam_rect", &self.webcam_rect)
+            .field("hide_webcam_in_gameplay", &self.hide_webcam_in_gameplay)
             .finish()
     }
 }
@@ -330,12 +416,24 @@ pub struct ExportOptions {
     pub format: OutputFormat,
     /// Permitir el codificador por GPU (si se detecta uno).
     pub use_gpu: bool,
+    /// Zona de la webcam (solo para `OutputFormat::VerticalWebcam`).
+    pub webcam: Option<NormRect>,
+    /// Tapar la webcam dentro del juego (solo para `VerticalWebcam`).
+    pub hide_webcam: bool,
 }
 
 impl ExportOptions {
     /// Si hay que recodificar (formato vertical o petición explícita).
     pub fn needs_reencode(&self) -> bool {
         self.reencode || self.format.is_vertical()
+    }
+
+    /// Datos del formato vertical con webcam para el grafo de filtros.
+    pub fn vertical(&self) -> crate::media::export::VerticalOpts {
+        crate::media::export::VerticalOpts {
+            webcam: self.webcam,
+            hide_webcam: self.hide_webcam,
+        }
     }
 }
 
@@ -360,4 +458,21 @@ pub struct ExportRequest {
     pub output_dir: PathBuf,
     pub config: AppConfig,
     pub clips: Vec<ClipSuggestion>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn norm_rect_clamps() {
+        let r = NormRect::new(0.725, 0.743, 0.275, 0.257).clamped();
+        assert!(r.is_some());
+        let r = NormRect::new(-0.2, 0.5, 0.5, 0.9).clamped().unwrap();
+        assert_eq!((r.x, r.y), (0.0, 0.5));
+        assert!((r.w - 0.3).abs() < 1e-6 && (r.h - 0.5).abs() < 1e-6);
+        assert!(NormRect::new(0.5, 0.5, 0.0, 0.2).clamped().is_none());
+        assert!(NormRect::new(f32::NAN, 0.0, 0.2, 0.2).clamped().is_none());
+        assert!(NormRect::new(1.2, 0.0, 0.2, 0.2).clamped().is_none());
+    }
 }

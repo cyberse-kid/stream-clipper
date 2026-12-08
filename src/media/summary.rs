@@ -184,6 +184,7 @@ pub fn build_summary(
             start: *start,
             duration: *dur,
             format: opts.format,
+            vertical: opts.vertical(),
             has_audio: true,
             use_gpu: opts.use_gpu,
             out: &seg,
@@ -230,6 +231,8 @@ mod tests {
             reencode: false,
             format,
             use_gpu,
+            webcam: None,
+            hide_webcam: true,
         }
     }
 
@@ -367,6 +370,60 @@ mod tests {
         let after = std::fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0);
         assert_eq!(before, after);
 
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn integration_summary_webcam() {
+        let Ok(paths) = crate::media::ffmpeg::resolve(None) else {
+            return;
+        };
+        let src = std::env::temp_dir().join(format!("sc_sumwc_src_{}.mp4", std::process::id()));
+        let made = hidden_command(&paths.ffmpeg)
+            .args(["-hide_banner", "-nostdin", "-v", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=1920x1080:rate=30:duration=6",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"])
+            .args(["-shortest"])
+            .arg(&src)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            return;
+        }
+        let out_dir = std::env::temp_dir().join(format!("sc_sumwc_out_{}", std::process::id()));
+        let o = ExportOptions {
+            reencode: false,
+            format: OutputFormat::VerticalWebcam,
+            use_gpu: false,
+            webcam: Some(crate::models::NormRect::new(0.725, 0.743, 0.275, 0.257)),
+            hide_webcam: true,
+        };
+        let cancel = AtomicBool::new(false);
+        let r = build_summary(
+            &paths,
+            &src,
+            &out_dir,
+            &[sug(0.5, 2.0), sug(3.0, 4.5)],
+            &o,
+            &mut Ctx {
+                cancel: &cancel,
+                progress: &mut |_| {},
+                log: &mut |_| {},
+            },
+        );
+        let Ok(path) = r else {
+            panic!("resumen con webcam falló: {r:?}");
+        };
+        let size = probe(&paths, &path, "stream=width,height", "csv=s=x:p=0");
+        assert!(size.starts_with("1080x1920"), "{size}");
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_dir_all(&out_dir);
     }

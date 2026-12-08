@@ -4,7 +4,7 @@ use eframe::egui;
 
 use super::{ConnTest, StreamClipperApp};
 use crate::config;
-use crate::models::AiProvider;
+use crate::models::{AiProvider, PreviewPlayer};
 
 const OK_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 200, 120);
 const ERR_COLOR: egui::Color32 = egui::Color32::from_rgb(230, 80, 80);
@@ -180,7 +180,27 @@ impl StreamClipperApp {
             &mut self.config.use_gpu_encoder,
             "Usar GPU para codificar (más rápido)",
         );
-        ui.add(egui::Slider::new(&mut self.config.max_clips, 1..=20).text("Máx. clips"));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Webcam (formatos verticales con webcam)").strong());
+        self.webcam_controls(ui);
+        ui.add_space(4.0);
+        ui.add(
+            egui::Slider::new(
+                &mut self.config.max_clips,
+                1..=crate::models::MAX_CLIPS_LIMIT,
+            )
+            .text("Máx. clips"),
+        );
+        ui.horizontal(|ui| {
+            ui.label("Reproductor de vista previa");
+            egui::ComboBox::from_id_salt("preview_player")
+                .selected_text(self.config.preview_player.label())
+                .show_ui(ui, |ui| {
+                    for p in [PreviewPlayer::Windows, PreviewPlayer::Ffplay] {
+                        ui.selectable_value(&mut self.config.preview_player, p, p.label());
+                    }
+                });
+        });
 
         ui.separator();
         ui.label(egui::RichText::new("Transcripción de voz").strong());

@@ -311,7 +311,17 @@ fn run_export(
         reencode: req.config.reencode_clips,
         format: req.config.output_format,
         use_gpu: req.config.use_gpu_encoder,
+        webcam: req.config.webcam_rect,
+        hide_webcam: req.config.hide_webcam_in_gameplay,
     };
+    if opts.format == crate::models::OutputFormat::VerticalWebcam
+        && opts.vertical().valid_webcam().is_none()
+    {
+        let _ = tx.send(ProgressEvent::Log(
+            "Formato con webcam sin zona de webcam configurada: se exporta el juego completo              con fondo desenfocado."
+                .to_string(),
+        ));
+    }
     fs::create_dir_all(&req.output_dir)
         .map_err(|e| Exit::Failed(format!("No se pudo crear la carpeta de salida: {e}")))?;
 
@@ -635,6 +645,8 @@ mod tests {
                 reencode: false,
                 format: OutputFormat::VerticalBlur,
                 use_gpu,
+                webcam: None,
+                hide_webcam: true,
             },
             &mut Ctx {
                 cancel: &AtomicBool::new(false),

@@ -38,6 +38,19 @@ PARA SACAR CLIPS
      desenfocado": para TikTok, Shorts y Reels. El fondo desenfocado
      se recomienda para videojuegos porque no corta la imagen.
      Los verticales tardan mas en exportarse.
+   - "Vertical 9:16 - estilo Twitch (webcam arriba)": el juego recortado
+     al centro a pantalla completa y tu webcam encima, arriba.
+   - "Vertical 9:16 - webcam arriba + juego completo": la webcam arriba
+     y el juego entero (16:9) debajo, sobre fondo desenfocado. Util si
+     la accion se sale del centro.
+     La casilla "Ocultar la webcam dentro del juego" tapa la webcam que
+     sale en el propio juego, para que tu cara no aparezca dos veces.
+     Para estos dos formatos hay que marcar donde esta tu webcam:
+     elige antes el video de entrada, pulsa "Configurar webcam...",
+     arrastra un rectangulo sobre tu webcam en la imagen y pulsa
+     "Guardar". Con "Otro fotograma" ves otro instante del video;
+     "Borrar" quita la zona guardada. Sin webcam marcada se exporta
+     como recorte al centro (estilo Twitch) o con fondo desenfocado.
 6. Marca lo que quieres obtener:
    - "Clips sueltos": un archivo por cada clip.
    - "Video resumen para YouTube": un solo video con todos los clips
