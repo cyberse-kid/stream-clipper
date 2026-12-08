@@ -136,6 +136,12 @@ anunciador del juego). Úsalo para priorizar jugadas destacadas (pentakill, quad
 clutch, risas, gritos, reacciones) por encima de candidatos solo con volumen alto, y para \
 escribir títulos concretos basados en lo dicho. No inventes lo que no aparece en el transcript; \
 sin transcript, usa títulos genéricos pero llamativos.\n\
+Algunos candidatos traen el campo event: es un HECHO del juego detectado leyendo el marcador de \
+League of Legends (por ejemplo \"Triple kill (7/2/3)\", \"Kill (5/1/0)\" o \"Muerte (5/2/0)\"), no una \
+suposición. Los candidatos con event de kill o multikill (doble, triple, cuádruple, pentakill) son \
+la prioridad: inclúyelos antes que los candidatos solo de audio, sobre todo los multikills. Las \
+muertes solo si sobra espacio o hay una reacción clara. Basa el título en el evento (\"Triple kill con ...\", \
+\"Kill a ...\") sin inventar campeones, rivales ni objetivos que no consten en el transcript.\n\
 Elige los mejores clips, hasta max_clips, priorizando score alto y picos marcados (peak_db muy por encima de baseline_db). \
 Evita clips que se solapen entre sí. Puedes ajustar ligeramente start/end, pero siempre dentro del rango \
 del candidato (±5 s) y respetando min_clip_sec y max_clip_sec de duración.\n\

@@ -110,3 +110,20 @@ PROBLEMAS FRECUENTES
 - Error de API key: revisa que pegaste la clave completa, sin espacios,
   y que pulsaste "Guardar configuracion".
 - No se detectan momentos: abre la seccion "Avanzado" y baja el umbral.
+
+KILLS Y MUERTES (League of Legends)
+-----------------------------------
+Si grabas partidas de League of Legends, la app lee sola el marcador
+K/D/A del juego (arriba a la derecha) y detecta tus kills, dobles,
+triples, etc. y tus muertes. No usa internet para esto: usa el
+reconocimiento de texto de Windows. Se activa con la casilla "Detectar
+kills y muertes (League of Legends)" (viene marcada).
+- En "Ver momentos detectados" salen con el icono de espadas (kill) o
+  calavera (muerte). La casilla "Solo kills / muertes" filtra la lista.
+- Los botones "Anadir todas las kills" y "Anadir todas las muertes"
+  meten todos esos momentos en la revision de golpe.
+- Las kills y multikills tienen prioridad para la IA sobre los momentos
+  de solo volumen.
+Limites: solo Windows; los tiempos tienen unos 2 segundos de margen;
+si el video no es de LoL o el marcador esta oculto, la app lo avisa y
+sigue solo con el audio. Un VOD de 2 horas tarda 1-2 minutos mas.

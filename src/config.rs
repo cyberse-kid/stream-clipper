@@ -280,6 +280,25 @@ mod tests {
         assert!(cfg.transcription_keywords.contains("pentakill"));
         assert_eq!(cfg.webcam_rect, None);
         assert!(cfg.hide_webcam_in_gameplay);
+        assert!(cfg.detect_lol_events);
+        assert_eq!(cfg.lol_kda_rect, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lol_settings_roundtrip() {
+        let dir = tmp_dir("lol");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let cfg = AppConfig {
+            detect_lol_events: false,
+            lol_kda_rect: Some(crate::models::NormRect::new(0.86, 0.001, 0.04, 0.026)),
+            ..AppConfig::default()
+        };
+        save_to(&path, &cfg).unwrap();
+        let back = load_from(&path).unwrap();
+        assert!(!back.detect_lol_events);
+        assert_eq!(back.lol_kda_rect, cfg.lol_kda_rect);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

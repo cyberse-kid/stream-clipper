@@ -7,7 +7,7 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
 use crate::ai;
-use crate::media::{Ctx, MediaError, analysis, export, ffmpeg, summary};
+use crate::media::{Ctx, MediaError, analysis, export, ffmpeg, lol, summary};
 use crate::models::{
     AnalysisRequest, ExportOptions, ExportRequest, OutputFormat, PortraitLayout, ProgressEvent,
     Stage,
@@ -119,6 +119,13 @@ fn run_analysis(
         )?
     };
     check_cancel(cancel)?;
+
+    // 2b. Kills y muertes de League of Legends (opcional; nunca aborta el análisis).
+    let mut candidates = candidates;
+    if req.config.detect_lol_events {
+        detect_lol_events(req, &paths, duration, &mut candidates, tx, cancel)?;
+        check_cancel(cancel)?;
+    }
     if candidates.is_empty() {
         return Err(Exit::Failed(
             "No se detectaron momentos destacados. Prueba bajar el umbral (dB) en Avanzado."
@@ -132,7 +139,6 @@ fn run_analysis(
     let _ = tx.send(ProgressEvent::CandidatesFound(candidates.clone()));
 
     // 3. Transcripción (opcional) de los mejores candidatos.
-    let mut candidates = candidates;
     if req.config.transcribe {
         transcribe_candidates(&req.config, &paths, &req.input, &mut candidates, tx, cancel)?;
         check_cancel(cancel)?;
@@ -142,6 +148,74 @@ fn run_analysis(
 
     // 4. IA.
     query_ai(&req.config, duration, &candidates, tx, cancel)
+}
+
+/// Detecta kills y muertes y las funde con los candidatos de audio. Solo la
+/// cancelación es un error: si no hay K/D/A o falla algo, se sigue con el audio.
+fn detect_lol_events(
+    req: &AnalysisRequest,
+    paths: &crate::media::FfmpegPaths,
+    duration: f64,
+    candidates: &mut Vec<crate::models::CandidateSegment>,
+    tx: &Sender<ProgressEvent>,
+    cancel: &AtomicBool,
+) -> Result<(), Exit> {
+    let log = |m: String| {
+        let _ = tx.send(ProgressEvent::Log(m));
+    };
+    let _ = tx.send(ProgressEvent::StageChanged(Stage::DetectingEvents));
+    let result = {
+        let mut on_progress = |f: f32| {
+            let f = f.clamp(0.0, 1.0);
+            let _ = tx.send(ProgressEvent::Progress {
+                fraction: f,
+                message: format!("Detectando kills y muertes… {:.0}%", f * 100.0),
+            });
+        };
+        let mut on_log = |m: String| {
+            let _ = tx.send(ProgressEvent::Log(m));
+        };
+        lol::detect(
+            paths,
+            &req.input,
+            duration,
+            req.config.webcam_rect,
+            req.config.lol_kda_rect,
+            &mut Ctx {
+                cancel,
+                progress: &mut on_progress,
+                log: &mut on_log,
+            },
+        )
+    };
+    let report = match result {
+        Ok(r) => r,
+        Err(MediaError::Cancelled) => return Err(Exit::Cancelled),
+        Err(e) => {
+            log(format!(
+                "No se pudieron detectar kills y muertes ({e}); se continúa solo con el audio."
+            ));
+            return Ok(());
+        }
+    };
+    if report.kda_rect.is_none() {
+        log("No se encontró el marcador K/D/A de League of Legends (¿otro juego o HUD oculto?); se continúa solo con el audio.".to_string());
+        return Ok(());
+    }
+    if report.events.is_empty() {
+        log("Se leyó el K/D/A pero no se detectó ninguna kill ni muerte.".to_string());
+        return Ok(());
+    }
+    log(lol::summary_line(&report));
+    let audio = std::mem::take(candidates);
+    *candidates = lol::merge_events_into_candidates(
+        &report.events,
+        audio,
+        duration,
+        req.config.analysis.max_clip_sec,
+    );
+    let _ = tx.send(ProgressEvent::CandidatesFound(candidates.clone()));
+    Ok(())
 }
 
 /// Fase 1 (solo IA): repite `select_clips` con candidatos ya analizados.

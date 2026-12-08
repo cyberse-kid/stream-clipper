@@ -43,6 +43,20 @@ La aplicación **no sube nada** a redes sociales ni a YouTube: los archivos gene
 
 Si está activada (**Transcripción de voz** en Ajustes, activa por defecto), tras detectar los candidatos la app transcribe con Whisper (`whisper-large-v3-turbo` en Groq, `whisper-1` en OpenAI) el audio de los mejores tramos (hasta **Máx. tramos a transcribir**, 15 por defecto). La IA recibe lo dicho (voz del streamer y anunciador del juego, p. ej. "PENTAKILL") para priorizar jugadas destacadas y escribir títulos concretos. Puedes ajustar el modelo, el idioma (vacío = automático) y las palabras clave que ayudan al reconocimiento. Si tu proveedor no ofrece transcripción o falla, el análisis continúa sin ella.
 
+## Kills y muertes de League of Legends
+
+Con **Detectar kills y muertes (League of Legends)** activa (por defecto), tras el análisis de audio la app busca las kills, multikills (doble, triple, cuádruple, penta), asistencias y muertes del jugador, de forma local y sin red:
+
+- ffmpeg decodifica solo los fotogramas clave (~1 cada 2 s) y entrega la franja del K/D/A del HUD (arriba a la derecha) ampliada y una miniatura.
+- El K/D/A se lee con el OCR de Windows (`Windows.Media.Ocr`, hace falta un idioma de OCR instalado; es-ES/es-MX/en-US). La zona se localiza sola con varios fotogramas; se puede forzar con `lol_kda_rect` en el `config.toml` (coordenadas normalizadas 0..1). Una lectura nueva debe repetirse y ser coherente (monótona; 0/0/0 = nueva partida), y se confirma con una segunda pasada de OCR.
+- Kill = sube K; kills a ≤10 s forman multikill; muerte = sube D, y el instante exacto lo marca la pantalla en grises (caída de saturación, sin contar webcam ni HUD); asistencia = sube A.
+- Cada evento se convierte en un candidato (kill [-15 s, +5 s], multikill [primera -12 s, última +6 s], muerte [-20 s, +3 s]) y se fusiona con los candidatos de audio que se solapan. Pesan más que el audio (multikill > kill > muerte) y la IA recibe el evento como un hecho del juego.
+- En **Ver momentos detectados** se ve el evento (⚔ kill, ☠ muerte) con el filtro **Solo kills / muertes**, y hay botones **Añadir todas las kills** / **Añadir todas las muertes**.
+
+Coste medido en un VOD de 1h55 (1080p60, 6,3 GB): ~90 s con una build de depuración, ~100 MB de RAM de ffmpeg y ~35 MB del proceso.
+
+Límites: solo Windows (OCR del sistema); el instante de un evento tiene una resolución de ~2 s (intervalo de fotogramas clave); si el VOD tiene fotogramas clave muy separados (>3 s) se decodifica todo y es más lento; no distingue de quién es una kill si el HUD muestra a otro jugador (espectador); si el HUD está oculto o es otro juego, se avisa en el registro y se sigue solo con el audio. De momento no hay selector visual de la zona del K/D/A: solo detección automática o `lol_kda_rect` a mano.
+
 ## Opciones
 
 - **Copia rápida vs recodificar**: la copia rápida (stream copy) es casi instantánea pero corta en fotogramas clave, así que los límites pueden no ser exactos. Recodificar da cortes precisos pero tarda más.
@@ -62,5 +76,5 @@ A la IA se envía un resumen JSON de métricas de audio (tiempos, niveles) y, si
 - `src/config.rs`: carga, guardado y validación de la configuración.
 - `src/ai.rs`: cliente de la API de IA y parseo de sugerencias.
 - `src/pipeline.rs`: orquestación en hilo aparte (análisis, IA, exportación).
-- `src/media/`: `ffmpeg` (localización y ejecución), `analysis` (métricas de audio), `export` (corte de clips).
+- `src/media/`: `ffmpeg` (localización y ejecución), `analysis` (métricas de audio), `lol` y `ocr` (kills/muertes por OCR del K/D/A), `export` (corte de clips).
 - `src/ui/`: interfaz egui (`settings`, `main_panel`, `results`).

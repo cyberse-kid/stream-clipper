@@ -203,6 +203,19 @@ impl StreamClipperApp {
         });
 
         ui.separator();
+        ui.checkbox(
+            &mut self.config.detect_lol_events,
+            "Detectar kills y muertes (League of Legends)",
+        );
+        ui.label(
+            egui::RichText::new(
+                "Lee el K/D/A del HUD con el OCR de Windows (local, sin red). La zona se localiza sola;                  si no es LoL se ignora.",
+            )
+            .small()
+            .weak(),
+        );
+
+        ui.separator();
         ui.label(egui::RichText::new("Transcripción de voz").strong());
         ui.checkbox(
             &mut self.config.transcribe,

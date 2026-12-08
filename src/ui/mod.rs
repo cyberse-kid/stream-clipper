@@ -436,6 +436,7 @@ impl StreamClipperApp {
                 if matches!(
                     s,
                     Stage::Analyzing
+                        | Stage::DetectingEvents
                         | Stage::Transcribing
                         | Stage::QueryingAi
                         | Stage::Exporting

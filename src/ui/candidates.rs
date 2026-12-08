@@ -26,6 +26,8 @@ pub(super) enum CandSort {
 pub(super) struct ManualUi {
     pub show_candidates: bool,
     sort: CandSort,
+    /// Mostrar solo los momentos con kill o muerte detectadas.
+    only_events: bool,
     time: String,
     before: f64,
     after: f64,
@@ -38,6 +40,7 @@ impl Default for ManualUi {
         Self {
             show_candidates: false,
             sort: CandSort::default(),
+            only_events: false,
             time: String::new(),
             before: DEFAULT_BEFORE,
             after: DEFAULT_AFTER,
@@ -97,8 +100,33 @@ fn overlap_ratio(a: (f64, f64), b: (f64, f64)) -> f64 {
     }
 }
 
-/// Título de un candidato: primeras palabras del transcript o `Momento mm:ss`.
+/// Qué contiene el evento de un candidato: (hay kill, hay muerte).
+fn event_flags(c: &CandidateSegment) -> (bool, bool) {
+    match c.event.as_deref() {
+        Some(e) => {
+            let e = e.to_lowercase();
+            (e.contains("kill"), e.contains("muerte"))
+        }
+        None => (false, false),
+    }
+}
+
+/// Icono del evento de un candidato (⚔ kill, ☠ muerte).
+fn event_icon(c: &CandidateSegment) -> &'static str {
+    match event_flags(c) {
+        (true, true) => "⚔☠",
+        (true, false) => "⚔",
+        (false, true) => "☠",
+        _ => "",
+    }
+}
+
+/// Título de un candidato: el evento del juego, las primeras palabras del
+/// transcript o `Momento mm:ss`.
 fn candidate_title(c: &CandidateSegment) -> String {
+    if let Some(e) = c.event.as_deref().filter(|e| !e.is_empty()) {
+        return e.chars().take(MAX_TITLE).collect();
+    }
     let from_text = c.transcript.as_deref().map(|t| {
         let words: Vec<&str> = t.split_whitespace().take(6).collect();
         words.join(" ")
@@ -182,6 +210,30 @@ impl StreamClipperApp {
         );
     }
 
+    /// Añade a la revisión todos los momentos con kill (o muerte) aún no añadidos.
+    fn add_all_events(&mut self, deaths: bool) {
+        let picks: Vec<ClipSuggestion> = self
+            .saved_candidates
+            .iter()
+            .filter(|c| {
+                let (k, d) = event_flags(c);
+                (if deaths { d } else { k }) && !self.range_added(c.start_sec, c.end_sec)
+            })
+            .map(|c| ClipSuggestion {
+                start_sec: c.start_sec,
+                end_sec: c.end_sec,
+                title: candidate_title(c),
+                reason: format!(
+                    "Detectado en el juego: {}",
+                    c.event.as_deref().unwrap_or_default()
+                ),
+            })
+            .collect();
+        for p in picks {
+            self.add_review_clip(p);
+        }
+    }
+
     /// Botón de momentos detectados y formulario manual.
     pub(super) fn tools_section(&mut self, ui: &mut egui::Ui) {
         if self.is_running() || self.input.is_none() {
@@ -205,6 +257,38 @@ impl StreamClipperApp {
                     self.manual.show_candidates = true;
                 }
             });
+            let kills = self
+                .saved_candidates
+                .iter()
+                .filter(|c| event_flags(c).0)
+                .count();
+            let deaths = self
+                .saved_candidates
+                .iter()
+                .filter(|c| event_flags(c).1)
+                .count();
+            if kills + deaths > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            kills > 0,
+                            egui::Button::new(format!("⚔ Añadir todas las kills ({kills})")),
+                        )
+                        .clicked()
+                    {
+                        self.add_all_events(false);
+                    }
+                    if ui
+                        .add_enabled(
+                            deaths > 0,
+                            egui::Button::new(format!("☠ Añadir todas las muertes ({deaths})")),
+                        )
+                        .clicked()
+                    {
+                        self.add_all_events(true);
+                    }
+                });
+            }
             ui.add_space(4.0);
         }
         if duration.is_some() {
@@ -310,6 +394,10 @@ impl StreamClipperApp {
                     ui.label("Ordenar por:");
                     ui.selectable_value(&mut self.manual.sort, CandSort::Score, "Puntuación");
                     ui.selectable_value(&mut self.manual.sort, CandSort::Time, "Tiempo");
+                    if self.saved_candidates.iter().any(|c| c.event.is_some()) {
+                        ui.separator();
+                        ui.checkbox(&mut self.manual.only_events, "Solo kills / muertes");
+                    }
                 });
                 ui.separator();
                 to_add = self.candidate_rows(ui);
@@ -355,6 +443,9 @@ impl StreamClipperApp {
             .show(ui, |ui| {
                 for i in order {
                     let c = &self.saved_candidates[i];
+                    if self.manual.only_events && c.event.is_none() {
+                        continue;
+                    }
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
@@ -365,8 +456,15 @@ impl StreamClipperApp {
                                 format_time(c.end_sec),
                                 format_time(c.end_sec - c.start_sec)
                             ));
-                            ui.label(format!("score {:.1}", c.score));
-                            ui.label(format!("+{:.0} dB", c.peak_db - c.baseline_db));
+                            if let Some(ev) = &c.event {
+                                ui.label(
+                                    egui::RichText::new(format!("{} {ev}", event_icon(c))).strong(),
+                                )
+                                .on_hover_text("Hecho del juego detectado leyendo el K/D/A");
+                            } else {
+                                ui.label(format!("score {:.1}", c.score));
+                                ui.label(format!("+{:.0} dB", c.peak_db - c.baseline_db));
+                            }
                             if c.transcript.is_some() {
                                 ui.label("🎤").on_hover_text("Transcrito con Whisper");
                             }
@@ -479,6 +577,7 @@ mod tests {
             baseline_db: 0.0,
             score: 1.0,
             transcript: Some("triple kill  vamos que si señores esto es otra cosa".into()),
+            event: None,
         };
         assert_eq!(candidate_title(&c), "triple kill vamos que si señores");
         c.transcript = None;

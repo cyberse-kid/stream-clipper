@@ -366,6 +366,12 @@ pub struct AppConfig {
     /// Tapar la webcam dentro del juego para que la cara no salga dos veces.
     #[serde(default = "default_true")]
     pub hide_webcam_in_gameplay: bool,
+    /// Detectar kills y muertes de League of Legends (OCR local del K/D/A).
+    #[serde(default = "default_true")]
+    pub detect_lol_events: bool,
+    /// Zona del K/D/A en el HUD; `None` = localizarla automáticamente.
+    #[serde(default)]
+    pub lol_kda_rect: Option<NormRect>,
 }
 
 impl Default for AppConfig {
@@ -396,6 +402,8 @@ impl Default for AppConfig {
             webcam_rect: None,
             portrait_layout: None,
             hide_webcam_in_gameplay: true,
+            detect_lol_events: true,
+            lol_kda_rect: None,
         }
     }
 }
@@ -431,6 +439,8 @@ impl fmt::Debug for AppConfig {
             .field("webcam_rect", &self.webcam_rect)
             .field("portrait_layout", &self.portrait_layout)
             .field("hide_webcam_in_gameplay", &self.hide_webcam_in_gameplay)
+            .field("detect_lol_events", &self.detect_lol_events)
+            .field("lol_kda_rect", &self.lol_kda_rect)
             .finish()
     }
 }
@@ -480,6 +490,45 @@ pub struct CandidateSegment {
     /// Lo dicho en el tramo (voz del streamer y del anunciador), si se transcribió.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    /// Hecho del juego detectado en el tramo (p. ej. "Triple kill (7/2/3)").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+}
+
+/// Tipo de evento de juego detectado (League of Legends).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum GameEventKind {
+    Kill,
+    /// Varias kills seguidas (2 = doble, 3 = triple, 4 = cuádruple, 5 = penta).
+    MultiKill(u8),
+    Death,
+    Assist,
+}
+
+impl GameEventKind {
+    pub fn label(&self) -> String {
+        match self {
+            GameEventKind::Kill => "Kill".to_string(),
+            GameEventKind::MultiKill(2) => "Doble kill".to_string(),
+            GameEventKind::MultiKill(3) => "Triple kill".to_string(),
+            GameEventKind::MultiKill(4) => "Cuádruple kill".to_string(),
+            GameEventKind::MultiKill(n) if *n >= 5 => "Pentakill".to_string(),
+            GameEventKind::MultiKill(n) => format!("Multikill x{n}"),
+            GameEventKind::Death => "Muerte".to_string(),
+            GameEventKind::Assist => "Asistencia".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct GameEvent {
+    /// Instante del evento (en multikills, el de la última kill).
+    pub time_sec: f64,
+    /// Instante de la primera kill de la racha (= `time_sec` en el resto).
+    pub start_sec: f64,
+    pub kind: GameEventKind,
+    pub kda_after: (u32, u32, u32),
+    pub confidence: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,6 +552,7 @@ pub enum Stage {
     Idle,
     CheckingFfmpeg,
     Analyzing,
+    DetectingEvents,
     Transcribing,
     QueryingAi,
     /// La IA ya propuso clips; la UI espera que el usuario elija y edite.
@@ -520,6 +570,7 @@ impl Stage {
             Stage::Idle => "En espera",
             Stage::CheckingFfmpeg => "Comprobando ffmpeg",
             Stage::Analyzing => "Analizando audio",
+            Stage::DetectingEvents => "Detectando kills y muertes",
             Stage::Transcribing => "Transcribiendo audio",
             Stage::QueryingAi => "Consultando a la IA",
             Stage::AwaitingSelection => "Elige los clips",

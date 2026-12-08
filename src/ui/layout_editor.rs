@@ -971,20 +971,84 @@ fn format_rel(sec: f64) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaKind {
+    Play,
+    Pause,
+}
+
+/// Botón de reproducción (verde, triángulo) o pausa (rojo, cuadrado) dibujado
+/// con el `Painter`. `active` = es el estado actual (borde resaltado);
+/// `enabled` = admite clic (si no, se ve apagado).
+fn media_button(ui: &mut egui::Ui, kind: MediaKind, active: bool, enabled: bool) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 28.0), sense);
+    let base = match kind {
+        MediaKind::Play => Color32::from_rgb(0x22, 0xC5, 0x5E),
+        MediaKind::Pause => Color32::from_rgb(0xEF, 0x44, 0x44),
+    };
+    let hovered = enabled && resp.hovered();
+    let bg = if hovered {
+        base.lerp_to_gamma(Color32::WHITE, 0.25)
+    } else if enabled || active {
+        base
+    } else {
+        base.gamma_multiply(0.35)
+    };
+    let fg = if enabled || active {
+        Color32::WHITE
+    } else {
+        Color32::from_white_alpha(120)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, bg);
+    if active {
+        let stroke_col = base.lerp_to_gamma(Color32::WHITE, 0.6);
+        painter.rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(2.0, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let c = rect.center();
+    match kind {
+        MediaKind::Play => {
+            let pts = vec![
+                pos2(c.x - 5.0, c.y - 8.0),
+                pos2(c.x - 5.0, c.y + 8.0),
+                pos2(c.x + 8.0, c.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, fg, egui::Stroke::NONE));
+        }
+        MediaKind::Pause => {
+            painter.rect_filled(Rect::from_center_size(c, vec2(12.0, 12.0)), 1.0, fg);
+        }
+    }
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 fn time_bar(ui: &mut egui::Ui, ed: &mut LayoutEditor) {
     ui.horizontal(|ui| {
-        let play = if ed.playing { "⏸" } else { "▶" };
-        let big =
-            egui::Button::new(egui::RichText::new(play).size(18.0)).min_size(vec2(40.0, 28.0));
-        if ui
-            .add(big)
-            .on_hover_text(
-                "Reproducir / pausar (Espacio). Sin audio: sirve para encuadrar.
-                 ←/→ avanzan o retroceden 1 s (Mayús: 5 s).",
-            )
-            .clicked()
-        {
+        let hint = "Sin audio: sirve para encuadrar. ←/→ avanzan o retroceden 1 s (Mayús: 5 s).";
+        let playing = ed.playing;
+        let play = media_button(ui, MediaKind::Play, playing, !playing)
+            .on_hover_text(format!("Reproducir (Espacio). {hint}"));
+        let pause = media_button(ui, MediaKind::Pause, !playing, playing)
+            .on_hover_text(format!("Pausar (Espacio). {hint}"));
+        if play.clicked() || pause.clicked() {
             ed.toggle_play();
+        }
+        if playing {
+            ui.colored_label(Color32::from_rgb(0x22, 0xC5, 0x5E), "● Reproduciendo");
         }
         ui.checkbox(&mut ed.repeat, "Repetir")
             .on_hover_text("Vuelve al inicio del clip al llegar al final");

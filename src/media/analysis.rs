@@ -355,6 +355,7 @@ fn score_segments(
                 baseline_db: seg.baseline,
                 score,
                 transcript: None,
+                event: None,
             }
         })
         .collect();
