@@ -19,3 +19,6 @@ target/
 # Added by cargo
 
 /target
+
+# Paquetes de release generados localmente
+/release/
