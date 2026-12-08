@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::encode::{Render, render, run_child};
 use super::export::{probe_streams, sanitize_filename, unique_path};
 use super::{Ctx, FfmpegPaths, MediaError, hidden_command};
-use crate::models::{ClipSuggestion, ExportOptions};
+use crate::models::{ClipSuggestion, ExportOptions, PortraitLayout};
 
 /// Parte del progreso reservada al paso final de concat.
 const CONCAT_SHARE: f64 = 0.03;
@@ -120,11 +120,15 @@ pub fn concat_clips(
 /// con concat sin recodificar. Siempre recodifica (H.264/AAC) para aplicar
 /// `opts.format`. Progreso 0..=1 repartido por duración de cada tramo más un
 /// paso final corto de concat. Devuelve la ruta del archivo.
+///
+/// `layouts` va en paralelo a `clips` (antes de ordenarlos): cada tramo usa su
+/// diseño de retrato; `None` o un índice ausente usa `opts.layout`.
 pub fn build_summary(
     paths: &FfmpegPaths,
     input: &Path,
     output_dir: &Path,
     clips: &[ClipSuggestion],
+    layouts: &[Option<PortraitLayout>],
     opts: &ExportOptions,
     ctx: &mut Ctx,
 ) -> Result<PathBuf, MediaError> {
@@ -133,11 +137,11 @@ pub fn build_summary(
             "No hay clips seleccionados para crear el video resumen.".into(),
         ));
     }
-    let mut sorted: Vec<&ClipSuggestion> = clips.iter().collect();
-    sorted.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    let mut sorted: Vec<(usize, &ClipSuggestion)> = clips.iter().enumerate().collect();
+    sorted.sort_by(|a, b| a.1.start_sec.total_cmp(&b.1.start_sec));
 
-    let mut segments: Vec<(f64, f64)> = Vec::with_capacity(sorted.len());
-    for c in &sorted {
+    let mut segments: Vec<(f64, f64, Option<PortraitLayout>)> = Vec::with_capacity(sorted.len());
+    for (orig, c) in &sorted {
         if !c.start_sec.is_finite() || !c.end_sec.is_finite() {
             return Err(MediaError::InvalidMedia(
                 "Los tiempos de un clip no son válidos.".into(),
@@ -149,7 +153,8 @@ pub fn build_summary(
                 "Cada clip debe terminar después de su inicio.".into(),
             ));
         }
-        segments.push((start, c.end_sec - start));
+        let layout = layouts.get(*orig).copied().flatten().or(opts.layout);
+        segments.push((start, c.end_sec - start, layout));
     }
     let total: f64 = segments.iter().map(|s| s.1).sum::<f64>().max(1e-6);
 
@@ -173,7 +178,7 @@ pub fn build_summary(
     let mut done = 0.0f64;
     let mut last_reported = 0.0f32;
     let mut parts: Vec<PathBuf> = Vec::with_capacity(segments.len());
-    for (i, (start, dur)) in segments.iter().enumerate() {
+    for (i, (start, dur, layout)) in segments.iter().enumerate() {
         if ctx.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
@@ -184,7 +189,11 @@ pub fn build_summary(
             start: *start,
             duration: *dur,
             format: opts.format,
-            vertical: opts.vertical(),
+            vertical: ExportOptions {
+                layout: *layout,
+                ..*opts
+            }
+            .vertical(),
             has_audio: true,
             use_gpu: opts.use_gpu,
             out: &seg,
@@ -233,6 +242,7 @@ mod tests {
             use_gpu,
             webcam: None,
             hide_webcam: true,
+            layout: None,
         }
     }
 
@@ -253,6 +263,7 @@ mod tests {
             &paths,
             Path::new("in.mp4"),
             Path::new("."),
+            &[],
             &[],
             &opts(OutputFormat::Original, false),
             &mut ctx,
@@ -329,6 +340,7 @@ mod tests {
                 &src,
                 &out_dir,
                 &clips,
+                &[],
                 &opts(format, true),
                 &mut Ctx {
                     cancel: &cancel,
@@ -359,6 +371,7 @@ mod tests {
             &src,
             &out_dir,
             &clips,
+            &[],
             &opts(OutputFormat::Original, false),
             &mut Ctx {
                 cancel: &cancel,
@@ -405,13 +418,21 @@ mod tests {
             use_gpu: false,
             webcam: Some(crate::models::NormRect::new(0.725, 0.743, 0.275, 0.257)),
             hide_webcam: true,
+            layout: None,
         };
         let cancel = AtomicBool::new(false);
         let r = build_summary(
             &paths,
             &src,
             &out_dir,
-            &[sug(0.5, 2.0), sug(3.0, 4.5)],
+            &[sug(3.0, 4.5), sug(0.5, 2.0)],
+            &[
+                Some(PortraitLayout {
+                    cam_on_top: false,
+                    ..PortraitLayout::default_for(o.webcam, 16.0 / 9.0)
+                }),
+                None,
+            ],
             &o,
             &mut Ctx {
                 cancel: &cancel,

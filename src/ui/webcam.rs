@@ -11,7 +11,8 @@ use crate::media::FfmpegPaths;
 use crate::media::frame::{FRAME_H, FRAME_W, extract_frame_rgba};
 use crate::models::NormRect;
 
-type FrameResult = Result<Vec<u8>, String>;
+/// Fotograma RGBA y aspecto (ancho/alto) de la fuente si se pudo medir.
+type FrameResult = Result<(Vec<u8>, Option<f32>), String>;
 
 /// Posición por defecto del fotograma (1/3 de la duración).
 const DEFAULT_POS_PCT: f32 = 100.0 / 3.0;
@@ -25,6 +26,8 @@ pub(super) struct WebcamUi {
     pos_pct: f32,
     /// Rectángulo en edición (normalizado).
     rect: Option<NormRect>,
+    /// Aspecto (ancho/alto) de la fuente, para normalizar el diseño vertical.
+    src_aspect: Option<f32>,
     /// Esquina donde empezó el arrastre (normalizada).
     anchor: Option<egui::Pos2>,
 }
@@ -38,6 +41,7 @@ impl Default for WebcamUi {
             error: None,
             pos_pct: DEFAULT_POS_PCT,
             rect: None,
+            src_aspect: None,
             anchor: None,
         }
     }
@@ -53,6 +57,10 @@ impl WebcamUi {
 fn spawn_frame(paths: FfmpegPaths, input: PathBuf, pct: f32) -> Receiver<FrameResult> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let aspect = crate::media::ffmpeg::probe_video_size(&paths, &input)
+            .ok()
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| w as f32 / h as f32);
         let res = crate::media::ffmpeg::probe_duration(&paths, &input)
             .map_err(|e| e.to_string())
             .and_then(|d| {
@@ -62,7 +70,8 @@ fn spawn_frame(paths: FfmpegPaths, input: PathBuf, pct: f32) -> Receiver<FrameRe
                     0.0
                 };
                 extract_frame_rgba(&paths, &input, t).map_err(|e| e.to_string())
-            });
+            })
+            .map(|rgba| (rgba, aspect));
         let _ = tx.send(res);
     });
     rx
@@ -134,7 +143,10 @@ impl StreamClipperApp {
         // Resultado del hilo de extracción.
         if let Some(rx) = &self.webcam.rx {
             match rx.try_recv() {
-                Ok(Ok(rgba)) => {
+                Ok(Ok((rgba, aspect))) => {
+                    if aspect.is_some() {
+                        self.webcam.src_aspect = aspect;
+                    }
                     let img = egui::ColorImage::from_rgba_unmultiplied([FRAME_W, FRAME_H], &rgba);
                     self.webcam.texture =
                         Some(ctx.load_texture("webcam_frame", img, egui::TextureOptions::LINEAR));
@@ -171,6 +183,10 @@ impl StreamClipperApp {
             Action::Cancel => w.open = false,
             Action::Clear => {
                 self.config.webcam_rect = None;
+                if let Some(l) = &mut self.config.portrait_layout {
+                    l.cam = None;
+                    *l = l.normalized(w.src_aspect.unwrap_or(16.0 / 9.0));
+                }
                 self.persist_config_quiet();
                 w.rect = None;
                 w.open = false;
@@ -178,6 +194,11 @@ impl StreamClipperApp {
             Action::Save => match w.rect.and_then(NormRect::clamped) {
                 Some(r) => {
                     self.config.webcam_rect = Some(r);
+                    // Mantiene coherente el diseño vertical general.
+                    if let Some(l) = &mut self.config.portrait_layout {
+                        l.cam = Some(r);
+                        *l = l.normalized(w.src_aspect.unwrap_or(16.0 / 9.0));
+                    }
                     self.persist_config_quiet();
                     w.open = false;
                 }

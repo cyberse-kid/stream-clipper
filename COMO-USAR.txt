@@ -38,8 +38,10 @@ PARA SACAR CLIPS
      desenfocado": para TikTok, Shorts y Reels. El fondo desenfocado
      se recomienda para videojuegos porque no corta la imagen.
      Los verticales tardan mas en exportarse.
-   - "Vertical 9:16 - estilo Twitch (webcam arriba)": el juego recortado
-     al centro a pantalla completa y tu webcam encima, arriba.
+   - "Vertical 9:16 - dividido (webcam + juego)": pantalla dividida con
+     tu webcam en una franja y el juego en la otra, como el "Diseno de
+     retrato" de Twitch. Se ajusta con "Editar diseno vertical..." (ver
+     mas abajo).
    - "Vertical 9:16 - webcam arriba + juego completo": la webcam arriba
      y el juego entero (16:9) debajo, sobre fondo desenfocado. Util si
      la accion se sale del centro.
@@ -49,8 +51,28 @@ PARA SACAR CLIPS
      elige antes el video de entrada, pulsa "Configurar webcam...",
      arrastra un rectangulo sobre tu webcam en la imagen y pulsa
      "Guardar". Con "Otro fotograma" ves otro instante del video;
-     "Borrar" quita la zona guardada. Sin webcam marcada se exporta
-     como recorte al centro (estilo Twitch) o con fondo desenfocado.
+     "Borrar" quita la zona guardada. Si ya hay un diseno vertical
+     guardado, la webcam nueva tambien se actualiza en el. Sin webcam
+     marcada se exporta sin webcam (recorte al centro o fondo
+     desenfocado).
+   - Editor "Diseno vertical" (solo con el formato dividido): pulsa
+     "Editar diseno vertical..." junto al formato (diseno general) o
+     "Diseno" en un clip de la revision (solo para ese clip; se marca
+     "diseno propio" y "Usar diseno general" lo quita).
+     * A la izquierda ves el fotograma con un rectangulo cian (juego) y
+       uno rosa (webcam). Arrastra el interior para moverlos y las
+       esquinas para cambiar su tamano (la proporcion de cada franja
+       queda fija).
+     * A la derecha ves la vista previa vertical en vivo. Arrastra el
+       divisor para cambiar el alto de la franja de la webcam.
+     * "Solo juego" / "Dividido" elige si hay webcam; "Intercambiar" la
+       pone arriba o abajo; "Restablecer" vuelve al diseno automatico.
+     * El deslizador de tiempo cambia el fotograma al soltarlo (o con
+       "Ver fotograma"). El boton de play avanza mostrando un
+       fotograma cada medio segundo aproximadamente.
+     * "Guardar" guarda el diseno. "Aplicar a todos los clips" (desde
+       un clip) lo copia a todos los clips y al diseno general.
+       "Cancelar" descarta los cambios.
 6. Marca lo que quieres obtener:
    - "Clips sueltos": un archivo por cada clip.
    - "Video resumen para YouTube": un solo video con todos los clips

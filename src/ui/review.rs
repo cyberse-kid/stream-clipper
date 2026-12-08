@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use eframe::egui;
 
+use super::layout_editor::Target;
 use super::{Job, StreamClipperApp, format_time};
 use crate::media::preview;
 use crate::models::{ExportRequest, OutputFormat, Stage};
@@ -65,6 +66,9 @@ impl StreamClipperApp {
             .is_some_and(|p| preview::can_preview(p, player));
         let preview_busy = self.preview_busy;
         let mut preview_idx: Option<usize> = None;
+        let mut design_idx: Option<usize> = None;
+        let show_design = self.layout_editor_applies();
+        let can_design = self.input.is_some() && self.ffmpeg_paths.is_some();
         for (i, clip) in self.review.iter_mut().enumerate() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -99,6 +103,24 @@ impl StreamClipperApp {
                         ui.spinner();
                         ui.label("Preparando vista previa…");
                     }
+                    if show_design {
+                        if ui
+                            .add_enabled(can_design, egui::Button::new("Diseño"))
+                            .on_hover_text("Editar el diseño vertical de este clip")
+                            .clicked()
+                        {
+                            design_idx = Some(i);
+                        }
+                        if clip.layout.is_some() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 120, 210),
+                                "● diseño propio",
+                            );
+                            if ui.small_button("Usar diseño general").clicked() {
+                                clip.layout = None;
+                            }
+                        }
+                    }
                 });
                 ui.add(
                     egui::Label::new(egui::RichText::new(&clip.suggestion.reason).small()).wrap(),
@@ -106,6 +128,9 @@ impl StreamClipperApp {
             });
         }
 
+        if let Some(i) = design_idx {
+            self.open_layout_editor(Target::Clip(i));
+        }
         if let Some(i) = preview_idx {
             self.preview_error = None;
             if let (Some(paths), Some(input), Some(clip)) =
@@ -162,6 +187,9 @@ impl StreamClipperApp {
             OutputFormat::VerticalWebcam | OutputFormat::VerticalWebcamFull
         ) {
             self.webcam_controls(ui);
+        }
+        if self.layout_editor_applies() {
+            self.layout_editor_button(ui);
         }
         ui.checkbox(&mut self.config.export_individual, "Clips sueltos");
         ui.checkbox(&mut self.config.make_summary, "Video resumen para YouTube");
@@ -237,6 +265,12 @@ impl StreamClipperApp {
         if clips.is_empty() {
             return;
         }
+        let layouts: Vec<_> = self
+            .review
+            .iter()
+            .filter(|c| c.selected)
+            .map(|c| c.layout)
+            .collect();
         // Guarda automáticamente; un fallo solo avisa.
         self.persist_config_quiet();
 
@@ -253,6 +287,7 @@ impl StreamClipperApp {
             output_dir,
             config: self.config.clone(),
             clips,
+            layouts,
         };
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));

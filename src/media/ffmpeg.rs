@@ -81,6 +81,48 @@ pub fn resolve(custom_dir: Option<&Path>) -> Result<FfmpegPaths, MediaError> {
     }
 }
 
+/// Ancho y alto en píxeles del primer stream de video (ffprobe).
+pub fn probe_video_size(paths: &FfmpegPaths, input: &Path) -> Result<(u32, u32), MediaError> {
+    let out = hidden_command(&paths.ffprobe)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=s=x:p=0",
+        ])
+        .arg(input)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|source| MediaError::Spawn {
+            tool: "ffprobe",
+            source,
+        })?;
+    if !out.status.success() {
+        return Err(MediaError::ProcessFailed {
+            tool: "ffprobe",
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    parse_size(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
+        MediaError::InvalidMedia("No se pudo leer el tamaño del video del archivo.".into())
+    })
+}
+
+/// Interpreta `1920x1080` (primera línea no vacía).
+fn parse_size(text: &str) -> Option<(u32, u32)> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut parts = line.split('x');
+    let w = parts.next()?.trim().parse::<u32>().ok()?;
+    let h = parts.next()?.trim().parse::<u32>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 /// Duración del vídeo en segundos (ffprobe).
 pub fn probe_duration(paths: &FfmpegPaths, input: &Path) -> Result<f64, MediaError> {
     let out = hidden_command(&paths.ffprobe)
@@ -117,4 +159,18 @@ pub fn probe_duration(paths: &FfmpegPaths, input: &Path) -> Result<f64, MediaErr
                 "No se pudo leer la duración del archivo. ¿Está dañado o no es un video?".into(),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sizes() {
+        assert_eq!(parse_size("1920x1080\n"), Some((1920, 1080)));
+        assert_eq!(parse_size("\n 640x360 \r\n"), Some((640, 360)));
+        assert_eq!(parse_size("0x1080"), None);
+        assert_eq!(parse_size("abc"), None);
+        assert_eq!(parse_size(""), None);
+    }
 }

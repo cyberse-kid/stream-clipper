@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::models::{AiProvider, AnalysisParams, AppConfig, CONFIG_VERSION, MAX_CLIPS_LIMIT};
+use crate::models::{
+    AiProvider, AnalysisParams, AppConfig, CONFIG_VERSION, MAX_CLIPS_LIMIT, NormRect,
+    PortraitLayout,
+};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -79,11 +82,25 @@ fn migrate_params(cfg: &mut AppConfig) -> bool {
     true
 }
 
+/// Crea el diseño de retrato a partir de la zona de webcam de versiones
+/// anteriores (se asume una fuente 16:9). Devuelve true si cambió algo.
+fn migrate_portrait_layout(cfg: &mut AppConfig) -> bool {
+    if cfg.portrait_layout.is_some() {
+        return false;
+    }
+    let Some(cam) = cfg.webcam_rect.and_then(NormRect::clamped) else {
+        return false;
+    };
+    cfg.portrait_layout = Some(PortraitLayout::default_for(Some(cam), 16.0 / 9.0));
+    true
+}
+
 fn load_from(path: &Path) -> Result<AppConfig, ConfigError> {
     let mut cfg = load_raw(path)?;
     let model_changed = migrate_retired_model(&mut cfg);
     let params_changed = migrate_params(&mut cfg);
-    if model_changed || params_changed {
+    let layout_changed = migrate_portrait_layout(&mut cfg);
+    if model_changed || params_changed || layout_changed {
         // Best effort: si no se puede guardar, la migración se repetirá al cargar.
         let _ = save_to(path, &cfg);
     }
@@ -285,6 +302,43 @@ mod tests {
             back.output_format,
             crate::models::OutputFormat::VerticalWebcam
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webcam_rect_migrates_to_portrait_layout() {
+        let dir = tmp_dir("portrait");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[webcam_rect]\nx = 0.728125\ny = 0.7416667\nw = 0.27031255\nh = 0.25833333\n",
+        )
+        .unwrap();
+        let cfg = load_from(&path).unwrap();
+        let cam = cfg.webcam_rect.unwrap();
+        let expected = PortraitLayout::default_for(Some(cam), 16.0 / 9.0);
+        assert_eq!(cfg.portrait_layout, Some(expected));
+        assert!(expected.cam.is_some());
+        // Se guardó, y una segunda carga no la cambia.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("portrait_layout"));
+        assert_eq!(load_from(&path).unwrap().portrait_layout, Some(expected));
+        // Un diseño ya existente no se pisa.
+        let custom = PortraitLayout {
+            cam_fraction: 0.4,
+            ..expected
+        };
+        let cfg = AppConfig {
+            webcam_rect: Some(cam),
+            portrait_layout: Some(custom),
+            ..AppConfig::default()
+        };
+        save_to(&path, &cfg).unwrap();
+        assert_eq!(load_from(&path).unwrap().portrait_layout, Some(custom));
+        // Sin webcam no hay diseño.
+        std::fs::write(&path, "max_clips = 3\n").unwrap();
+        assert_eq!(load_from(&path).unwrap().portrait_layout, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

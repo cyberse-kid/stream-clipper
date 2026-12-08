@@ -5,7 +5,9 @@ use std::process::Stdio;
 
 use super::encode::{Render, render, run_child};
 use super::{Ctx, FfmpegPaths, MediaError, hidden_command};
-use crate::models::{ClipSuggestion, ExportOptions, ExportedClip, NormRect, OutputFormat};
+use crate::models::{
+    ClipSuggestion, ExportOptions, ExportedClip, NormRect, OutputFormat, PortraitLayout,
+};
 
 /// Elige una ruta de salida que no exista todavía (`_2`, `_3`, ...).
 pub(crate) fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
@@ -32,6 +34,9 @@ const VERT_H: u32 = 1920;
 pub struct VerticalOpts {
     pub webcam: Option<NormRect>,
     pub hide_webcam: bool,
+    /// Diseño dividido para `VerticalWebcam` (ya normalizado). `None`: se
+    /// deriva de `webcam` suponiendo una fuente 16:9.
+    pub layout: Option<PortraitLayout>,
 }
 
 impl VerticalOpts {
@@ -48,25 +53,39 @@ const CAM_GAP: u32 = 20;
 /// Alto máximo de la webcam: ~45 % del lienzo.
 const CAM_MAX_H: u32 = 864;
 
-/// Ancho de la webcam en el estilo Twitch (95 % del lienzo) y su margen superior (3,6 %).
-const TW_CAM_W: u32 = 1026;
-const TW_CAM_TOP: u32 = 69;
-
-/// Grafo de `VerticalWebcam` (estilo Twitch): el juego recortado al centro en
-/// 9:16 a altura completa ocupa todo el lienzo, sin desenfoque, y la webcam va
-/// encima, centrada, casi a lo ancho (alto según su aspecto, máx. ~45 %).
-fn twitch_graph(rect: NormRect, input: &str, p: &str, output: &str) -> String {
-    let (w, h) = (VERT_W, VERT_H);
-    let (rx, ry, rw, rh) = (rect.x, rect.y, rect.w, rect.h);
+/// Expresiones de `crop` (píxeles pares a partir de `iw`/`ih`) para un rectángulo normalizado.
+fn crop_expr(r: NormRect) -> String {
     format!(
-        "[{input}]split=2[{p}a][{p}b];\
-         [{p}a]crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(min(ih\\,iw*16/9)/2)*2,\
-         scale={w}:{h}[{p}bg];\
-         [{p}b]crop=w=trunc(iw*{rw:.5}/2)*2:h=trunc(ih*{rh:.5}/2)*2:\
-         x=trunc(iw*{rx:.5}/2)*2:y=trunc(ih*{ry:.5}/2)*2,\
-         scale={TW_CAM_W}:{CAM_MAX_H}:force_original_aspect_ratio=decrease:force_divisible_by=2[{p}cam];\
-         [{p}bg][{p}cam]overlay=(W-w)/2:{TW_CAM_TOP},setsar=1[{output}]"
+        "crop=w=trunc(iw*{:.5}/2)*2:h=trunc(ih*{:.5}/2)*2:x=trunc(iw*{:.5}/2)*2:y=trunc(ih*{:.5}/2)*2",
+        r.w, r.h, r.x, r.y
     )
+}
+
+/// Grafo de `VerticalWebcam`: pantalla dividida con el `PortraitLayout`. La
+/// webcam y el juego se recortan de la fuente (cada uno con su rectángulo) y
+/// se escalan a su franja de 1080 px de ancho; `vstack` las une sin
+/// superponerlas (webcam arriba o abajo según `cam_on_top`). Sin webcam, solo
+/// el recorte del juego a 1080x1920. La salida lleva `setsar=1`.
+fn portrait_graph(layout: PortraitLayout, input: &str, p: &str, output: &str) -> String {
+    let w = PortraitLayout::CANVAS_W;
+    let (cam_h, game_h) = layout.slot_sizes();
+    let game = crop_expr(layout.game);
+    let Some(cam) = layout.cam else {
+        return format!("[{input}]{game},scale={w}:{game_h}:flags=bicubic,setsar=1[{output}]");
+    };
+    let cam = crop_expr(cam);
+    let order = if layout.cam_on_top {
+        format!("[{p}c][{p}g]")
+    } else {
+        format!("[{p}g][{p}c]")
+    };
+    [
+        format!("[{input}]split=2[{p}a][{p}b]"),
+        format!("[{p}a]{game},scale={w}:{game_h}:flags=bicubic,setsar=1[{p}g]"),
+        format!("[{p}b]{cam},scale={w}:{cam_h}:flags=bicubic,setsar=1[{p}c]"),
+        format!("{order}vstack=inputs=2[{output}]"),
+    ]
+    .join(";")
 }
 
 /// Grafo de `VerticalWebcamFull`: fondo desenfocado y oscurecido; arriba la webcam
@@ -122,8 +141,8 @@ fn webcam_graph(rect: NormRect, hide: bool, input: &str, p: &str, output: &str) 
 /// - `VerticalBlur`: fondo = frame cubriendo 1080x1920, reducido a 1/4 con
 ///   `fast_bilinear`, `boxblur` y vuelto a escalar (barato); delante el frame
 ///   a ancho 1080 centrado con `overlay`. Un único `setsar=1` al final.
-/// - `VerticalWebcam`: ver `twitch_graph`; sin webcam válida degrada a
-///   `VerticalCrop`.
+/// - `VerticalWebcam`: ver `portrait_graph` (sin diseño ni webcam, el juego
+///   centrado a pantalla completa).
 /// - `VerticalWebcamFull`: ver `webcam_graph`; sin webcam válida degrada a
 ///   `VerticalBlur`.
 pub(crate) fn vertical_graph(
@@ -140,10 +159,12 @@ pub(crate) fn vertical_graph(
             "[{input}]crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(min(ih\\,iw*16/9)/2)*2,\
                  scale={w}:{h},setsar=1[{output}]"
         )),
-        OutputFormat::VerticalWebcam => match opts.valid_webcam() {
-            Some(rect) => Some(twitch_graph(rect, input, prefix, output)),
-            None => vertical_graph(OutputFormat::VerticalCrop, opts, input, prefix, output),
-        },
+        OutputFormat::VerticalWebcam => {
+            let layout = opts
+                .layout
+                .unwrap_or_else(|| PortraitLayout::default_for(opts.valid_webcam(), 16.0 / 9.0));
+            Some(portrait_graph(layout, input, prefix, output))
+        }
         OutputFormat::VerticalWebcamFull => match opts.valid_webcam() {
             Some(rect) => Some(webcam_graph(rect, opts.hide_webcam, input, prefix, output)),
             None => vertical_graph(OutputFormat::VerticalBlur, opts, input, prefix, output),
@@ -343,6 +364,7 @@ mod tests {
             use_gpu: true,
             webcam: None,
             hide_webcam: true,
+            layout: None,
         }
     }
 
@@ -504,6 +526,7 @@ mod tests {
         VerticalOpts {
             webcam: rect,
             hide_webcam: hide,
+            layout: None,
         }
     }
 
@@ -548,7 +571,7 @@ mod tests {
             let t = g(Some(r), true);
             assert!(t.contains("split=3"), "{r:?}");
         }
-        // Estilo Twitch.
+        // Pantalla dividida (VerticalWebcam).
         let tw = |r| {
             vertical_graph(
                 OutputFormat::VerticalWebcam,
@@ -560,22 +583,44 @@ mod tests {
             .unwrap_or_default()
         };
         let t = tw(Some(rect));
-        assert!(t.starts_with("[0:v]split=2[va][vb]"));
-        assert!(t.contains("scale=1080:1920"));
-        assert!(t.contains("scale=1026:864:force_original_aspect_ratio=decrease"));
-        assert!(t.contains("overlay=(W-w)/2:69"));
-        assert!(!t.contains("boxblur"));
-        assert_eq!(t.matches("setsar").count(), 1);
+        assert!(t.starts_with("[0:v]split=2[va][vb];[va]crop=w="), "{t}");
+        assert!(t.contains("scale=1080:1344:flags=bicubic,setsar=1[vg]"));
+        assert!(t.contains("scale=1080:576:flags=bicubic,setsar=1[vc]"));
+        assert!(t.contains("[vc][vg]vstack=inputs=2[vout]"));
+        assert!(!t.contains("overlay") && !t.contains("boxblur"));
         assert!(t.ends_with("[vout]"));
         assert!(!t.contains(' '));
-        let crop = vertical_graph(
-            OutputFormat::VerticalCrop,
-            VerticalOpts::default(),
-            "0:v",
-            "v",
-            "vout",
-        );
-        assert_eq!(Some(tw(None)), crop);
+        // Sin webcam: el juego a pantalla completa.
+        let full = tw(None);
+        assert!(full.starts_with("[0:v]crop=w="));
+        assert!(full.ends_with("scale=1080:1920:flags=bicubic,setsar=1[vout]"));
+        assert!(!full.contains("vstack"));
+        // Webcam abajo.
+        let bottom = PortraitLayout {
+            cam_on_top: false,
+            ..PortraitLayout::default_for(Some(rect), 16.0 / 9.0)
+        };
+        let pg = portrait_graph(bottom, "0:v", "v", "vout");
+        assert!(pg.contains("[vg][vc]vstack=inputs=2[vout]"));
+        // Otra fracción: franjas 960 + 960 y recortes por rectángulo.
+        let half = PortraitLayout {
+            cam_fraction: 0.5,
+            ..PortraitLayout::default_for(Some(rect), 16.0 / 9.0)
+        }
+        .normalized(16.0 / 9.0);
+        let pg = portrait_graph(half, "0:v", "v", "vout");
+        assert!(pg.contains("scale=1080:960:flags=bicubic,setsar=1[vg]"));
+        assert!(pg.contains("scale=1080:960:flags=bicubic,setsar=1[vc]"));
+        let cam = half.cam.unwrap_or(rect);
+        assert!(pg.contains(&format!("crop=w=trunc(iw*{:.5}/2)*2", cam.w)));
+        assert!(pg.contains(&format!("x=trunc(iw*{:.5}/2)*2", half.game.x)));
+        // El diseño explícito manda sobre el webcam suelto.
+        let o = VerticalOpts {
+            layout: Some(bottom),
+            ..webcam_opts(None, true)
+        };
+        let pg = vertical_graph(OutputFormat::VerticalWebcam, o, "0:v", "v", "vout");
+        assert_eq!(pg, Some(portrait_graph(bottom, "0:v", "v", "vout")));
         // Sin rect (o inválido) degrada a VerticalBlur.
         let blur = vertical_graph(
             OutputFormat::VerticalBlur,
@@ -647,6 +692,7 @@ mod tests {
                     use_gpu: false,
                     webcam,
                     hide_webcam: hide,
+                    layout: None,
                 };
                 let cancel = AtomicBool::new(false);
                 let r = export_clip(&paths, &src, &out_dir, i + 1, &sug, &o, &mut ctx(&cancel));
@@ -692,6 +738,7 @@ mod tests {
             use_gpu: std::env::var("SC_REAL_GPU").is_ok(),
             webcam: Some(NormRect::new(0.725, 0.743, 0.275, 0.257)),
             hide_webcam: true,
+            layout: None,
         };
         let cancel = AtomicBool::new(false);
         let t = std::time::Instant::now();
@@ -705,6 +752,62 @@ mod tests {
             &mut ctx(&cancel),
         );
         println!("tiempo: {:.1}s -> {r:?}", t.elapsed().as_secs_f64());
+        assert!(r.is_ok());
+    }
+
+    /// Prueba manual del diseño dividido con un VOD real:
+    /// `SC_REAL_VOD=... SC_REAL_OUT=... [SC_REAL_START=1265] [SC_REAL_GAME_X=0.10] cargo test real_vod_split -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_vod_split() {
+        let (Ok(vod), Ok(out)) = (std::env::var("SC_REAL_VOD"), std::env::var("SC_REAL_OUT"))
+        else {
+            return;
+        };
+        let Ok(paths) = crate::media::ffmpeg::resolve(None) else {
+            return;
+        };
+        let start: f64 = std::env::var("SC_REAL_START")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1265.0);
+        let Ok((w, h)) = crate::media::ffmpeg::probe_video_size(&paths, Path::new(&vod)) else {
+            panic!("no se pudo leer el tamaño");
+        };
+        let cam = NormRect::new(0.728125, 0.7416667, 0.27031255, 0.25833333);
+        let mut layout = PortraitLayout::default_for(Some(cam), w as f32 / h as f32);
+        if let Some(x) = std::env::var("SC_REAL_GAME_X")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            layout.game.x = x;
+        }
+        println!("layout: {layout:?}");
+        let sug = ClipSuggestion {
+            start_sec: start,
+            end_sec: start + 20.0,
+            title: "split_test".into(),
+            reason: String::new(),
+        };
+        let o = ExportOptions {
+            reencode: false,
+            format: OutputFormat::VerticalWebcam,
+            use_gpu: std::env::var("SC_REAL_GPU").is_ok(),
+            webcam: Some(cam),
+            hide_webcam: true,
+            layout: Some(layout),
+        };
+        let cancel = AtomicBool::new(false);
+        let r = export_clip(
+            &paths,
+            Path::new(&vod),
+            Path::new(&out),
+            1,
+            &sug,
+            &o,
+            &mut ctx(&cancel),
+        );
+        println!("{r:?}");
         assert!(r.is_ok());
     }
 
@@ -763,6 +866,7 @@ mod tests {
                     use_gpu: true,
                     webcam: None,
                     hide_webcam: true,
+                    layout: None,
                 };
                 let cancel = AtomicBool::new(false);
                 let r = export_clip(&paths, &src, &out_dir, 1, &sug, &o, &mut ctx(&cancel));

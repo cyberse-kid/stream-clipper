@@ -177,6 +177,7 @@ impl StreamClipperApp {
             ReviewClip {
                 suggestion,
                 selected: true,
+                layout: None,
             },
         );
     }
@@ -457,6 +458,7 @@ mod tests {
                 reason: String::new(),
             },
             selected: true,
+            layout: None,
         };
         let mut v = vec![mk(10.0), mk(50.0)];
         insert_sorted(&mut v, mk(30.0));

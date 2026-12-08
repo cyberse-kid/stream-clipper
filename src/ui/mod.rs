@@ -1,6 +1,7 @@
 //! Interfaz de usuario (egui).
 
 mod candidates;
+mod layout_editor;
 mod main_panel;
 mod results;
 mod review;
@@ -132,6 +133,8 @@ pub struct StreamClipperApp {
     transcription_models: ModelList,
     /// Ventana "Configurar webcam".
     webcam: webcam::WebcamUi,
+    /// Ventana "Diseño vertical".
+    layout_editor: layout_editor::LayoutEditor,
 }
 
 impl StreamClipperApp {
@@ -179,6 +182,7 @@ impl StreamClipperApp {
             chat_models: ModelList::default(),
             transcription_models: ModelList::default(),
             webcam: webcam::WebcamUi::default(),
+            layout_editor: layout_editor::LayoutEditor::default(),
         };
         app.check_ffmpeg();
         // Restos de vistas previas de ejecuciones anteriores (best effort, en un hilo).
@@ -473,6 +477,7 @@ impl StreamClipperApp {
                         ReviewClip {
                             suggestion,
                             selected: true,
+                            layout: None,
                         }
                     })
                     .collect();
@@ -523,6 +528,7 @@ impl eframe::App for StreamClipperApp {
         self.settings_panel(ui);
         self.central_panel(ui);
         self.webcam_window(ui.ctx());
+        self.layout_editor_window(ui.ctx());
 
         // Solo repintamos periódicamente mientras haya trabajo pendiente.
         if self.is_running()
@@ -530,6 +536,7 @@ impl eframe::App for StreamClipperApp {
             || self.conn_rx.is_some()
             || self.preview_rx.is_some()
             || self.webcam.loading()
+            || self.layout_editor_busy()
             || self.chat_models.loading()
             || self.transcription_models.loading()
         {

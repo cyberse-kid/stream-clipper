@@ -57,7 +57,9 @@ pub enum OutputFormat {
     VerticalCrop,
     /// 9:16 con el video completo sobre un fondo desenfocado.
     VerticalBlur,
-    /// 9:16 estilo Twitch: recorte central del juego y la webcam encima, arriba.
+    /// 9:16 con pantalla dividida (como el "Diseño de retrato" de Twitch): una
+    /// franja para la webcam y otra para el juego, cada una con su rectángulo
+    /// de la fuente (ver `PortraitLayout`).
     VerticalWebcam,
     /// 9:16 con la webcam arriba y el juego completo (16:9) debajo, fondo desenfocado.
     VerticalWebcamFull,
@@ -69,7 +71,7 @@ impl OutputFormat {
             OutputFormat::Original => "Original (16:9)",
             OutputFormat::VerticalCrop => "Vertical 9:16 – recorte al centro",
             OutputFormat::VerticalBlur => "Vertical 9:16 – fondo desenfocado",
-            OutputFormat::VerticalWebcam => "Vertical 9:16 – estilo Twitch (webcam arriba)",
+            OutputFormat::VerticalWebcam => "Vertical 9:16 – dividido (webcam + juego)",
             OutputFormat::VerticalWebcamFull => "Vertical 9:16 – webcam arriba + juego completo",
         }
     }
@@ -122,6 +124,142 @@ impl NormRect {
             h: y1 - y0,
         };
         (r.w >= Self::MIN_SIZE && r.h >= Self::MIN_SIZE).then_some(r)
+    }
+}
+
+/// Diseño de retrato (1080x1920) de pantalla dividida: la webcam ocupa una
+/// franja y el juego otra, sin superponerse. Cada franja se alimenta de un
+/// rectángulo de la fuente (`NormRect` normalizado 0..1 sobre el fotograma
+/// completo) cuya proporción en píxeles coincide con la de su franja.
+///
+/// Es un valor puro: se guarda tal cual en la configuración (global) o por clip
+/// (`ReviewClip::layout`). Llama a [`PortraitLayout::normalized`] con el
+/// aspecto real de la fuente antes de renderizar o de editar.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortraitLayout {
+    /// Zona de la webcam en la fuente. `None`: el juego ocupa todo el lienzo.
+    pub cam: Option<NormRect>,
+    /// Zona del juego en la fuente.
+    pub game: NormRect,
+    /// Fracción del alto del lienzo para la webcam (`MIN_CAM_FRACTION..=MAX_CAM_FRACTION`).
+    pub cam_fraction: f32,
+    /// `true`: webcam arriba y juego abajo; `false`: al revés.
+    pub cam_on_top: bool,
+}
+
+impl Default for PortraitLayout {
+    fn default() -> Self {
+        Self {
+            cam: None,
+            game: NormRect::new(0.0, 0.0, 1.0, 1.0),
+            cam_fraction: Self::DEFAULT_CAM_FRACTION,
+            cam_on_top: true,
+        }
+    }
+}
+
+impl PortraitLayout {
+    /// Ancho del lienzo de salida.
+    pub const CANVAS_W: u32 = 1080;
+    /// Alto del lienzo de salida.
+    pub const CANVAS_H: u32 = 1920;
+    pub const MIN_CAM_FRACTION: f32 = 0.15;
+    pub const MAX_CAM_FRACTION: f32 = 0.5;
+    pub const DEFAULT_CAM_FRACTION: f32 = 0.30;
+
+    /// `cam_fraction` acotado a su rango (valor no finito: el predeterminado).
+    pub fn clamp_fraction(f: f32) -> f32 {
+        if f.is_finite() {
+            f.clamp(Self::MIN_CAM_FRACTION, Self::MAX_CAM_FRACTION)
+        } else {
+            Self::DEFAULT_CAM_FRACTION
+        }
+    }
+
+    /// Alto en píxeles `(webcam, juego)` de cada franja en el lienzo de 1920.
+    /// Ambos son pares y suman 1920. Sin webcam: `(0, 1920)`.
+    pub fn slot_sizes(&self) -> (u32, u32) {
+        if self.cam.is_none() {
+            return (0, Self::CANVAS_H);
+        }
+        let f = Self::clamp_fraction(self.cam_fraction);
+        let cam = ((Self::CANVAS_H as f32 * f / 2.0).round() as u32) * 2;
+        (cam, Self::CANVAS_H - cam)
+    }
+
+    /// Proporción ancho/alto en píxeles de la franja de la webcam
+    /// (`0.0` si no hay webcam).
+    pub fn slot_aspect_cam(&self) -> f32 {
+        match self.slot_sizes().0 {
+            0 => 0.0,
+            h => Self::CANVAS_W as f32 / h as f32,
+        }
+    }
+
+    /// Proporción ancho/alto en píxeles de la franja del juego.
+    pub fn slot_aspect_game(&self) -> f32 {
+        Self::CANVAS_W as f32 / self.slot_sizes().1.max(1) as f32
+    }
+
+    /// Ajusta `rect` para que, en píxeles de una fuente de proporción
+    /// `src_aspect` (ancho/alto), tenga la proporción `target_aspect_px`.
+    /// Conserva el centro y el mayor tamaño posible que cabe dentro del
+    /// rectángulo original (solo se encoge, nunca crece); queda dentro de 0..1.
+    /// Un rectángulo inválido (no finito o menor que `NormRect::MIN_SIZE`) se
+    /// sustituye por el fotograma completo; si las proporciones no son válidas
+    /// se devuelve el rectángulo recortado sin más.
+    pub fn fit_rect_to_aspect(rect: NormRect, target_aspect_px: f32, src_aspect: f32) -> NormRect {
+        let r = rect
+            .clamped()
+            .unwrap_or_else(|| NormRect::new(0.0, 0.0, 1.0, 1.0));
+        let valid = |v: f32| v.is_finite() && v > 0.0;
+        if !valid(target_aspect_px) || !valid(src_aspect) {
+            return r;
+        }
+        // Ancho normalizado por cada unidad de alto normalizado.
+        let k = target_aspect_px / src_aspect;
+        let (mut w, mut h) = (r.w, r.h);
+        if w > h * k {
+            w = h * k;
+        } else {
+            h = w / k;
+        }
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        NormRect {
+            x: (cx - w / 2.0).clamp(0.0, (1.0 - w).max(0.0)),
+            y: (cy - h / 2.0).clamp(0.0, (1.0 - h).max(0.0)),
+            w,
+            h,
+        }
+    }
+
+    /// Versión coherente del diseño para una fuente de proporción `src_aspect`:
+    /// `cam_fraction` acotada y los rectángulos de webcam y juego ajustados a
+    /// la proporción de su franja. Una webcam inválida pasa a `None`. Es
+    /// idempotente. Llámala tras cualquier cambio de `cam_fraction`.
+    pub fn normalized(mut self, src_aspect: f32) -> Self {
+        self.cam_fraction = Self::clamp_fraction(self.cam_fraction);
+        self.cam = self.cam.and_then(NormRect::clamped);
+        if let Some(cam) = self.cam {
+            let a = self.slot_aspect_cam();
+            self.cam = Some(Self::fit_rect_to_aspect(cam, a, src_aspect));
+        }
+        let a = self.slot_aspect_game();
+        self.game = Self::fit_rect_to_aspect(self.game, a, src_aspect);
+        self
+    }
+
+    /// Diseño inicial: la webcam dada (ajustada a su franja), el juego
+    /// centrado a altura completa con la proporción de su franja,
+    /// `cam_fraction` 0,30 y la webcam arriba. Sin webcam el juego ocupa todo
+    /// el lienzo. El resultado ya está normalizado.
+    pub fn default_for(cam: Option<NormRect>, src_aspect: f32) -> Self {
+        Self {
+            cam,
+            ..Self::default()
+        }
+        .normalized(src_aspect)
     }
 }
 
@@ -221,6 +359,10 @@ pub struct AppConfig {
     /// Zona de la webcam dentro del fotograma (para el formato con webcam).
     #[serde(default)]
     pub webcam_rect: Option<NormRect>,
+    /// Diseño de retrato global (formato `VerticalWebcam`); cada clip puede
+    /// sustituirlo con `ReviewClip::layout`. `None`: se deriva de `webcam_rect`.
+    #[serde(default)]
+    pub portrait_layout: Option<PortraitLayout>,
     /// Tapar la webcam dentro del juego para que la cara no salga dos veces.
     #[serde(default = "default_true")]
     pub hide_webcam_in_gameplay: bool,
@@ -252,6 +394,7 @@ impl Default for AppConfig {
             transcription_keywords: default_transcription_keywords(),
             preview_player: PreviewPlayer::default(),
             webcam_rect: None,
+            portrait_layout: None,
             hide_webcam_in_gameplay: true,
         }
     }
@@ -286,6 +429,7 @@ impl fmt::Debug for AppConfig {
             .field("transcribe_max", &self.transcribe_max)
             .field("preview_player", &self.preview_player)
             .field("webcam_rect", &self.webcam_rect)
+            .field("portrait_layout", &self.portrait_layout)
             .field("hide_webcam_in_gameplay", &self.hide_webcam_in_gameplay)
             .finish()
     }
@@ -420,6 +564,9 @@ pub struct ExportOptions {
     pub webcam: Option<NormRect>,
     /// Tapar la webcam dentro del juego (solo para `VerticalWebcam`).
     pub hide_webcam: bool,
+    /// Diseño dividido ya resuelto y normalizado (solo para `VerticalWebcam`).
+    /// `None`: se deriva de `webcam` con proporción 16:9.
+    pub layout: Option<PortraitLayout>,
 }
 
 impl ExportOptions {
@@ -433,6 +580,7 @@ impl ExportOptions {
         crate::media::export::VerticalOpts {
             webcam: self.webcam,
             hide_webcam: self.hide_webcam,
+            layout: self.layout,
         }
     }
 }
@@ -442,6 +590,8 @@ impl ExportOptions {
 pub struct ReviewClip {
     pub suggestion: ClipSuggestion,
     pub selected: bool,
+    /// Diseño de retrato propio de este clip; `None` = usar el global.
+    pub layout: Option<PortraitLayout>,
 }
 
 /// Petición de la fase de análisis (ffmpeg + IA).
@@ -458,6 +608,8 @@ pub struct ExportRequest {
     pub output_dir: PathBuf,
     pub config: AppConfig,
     pub clips: Vec<ClipSuggestion>,
+    /// Diseño por clip (misma longitud que `clips`); `None` = usar el global.
+    pub layouts: Vec<Option<PortraitLayout>>,
 }
 
 #[cfg(test)]
@@ -474,5 +626,222 @@ mod tests {
         assert!(NormRect::new(0.5, 0.5, 0.0, 0.2).clamped().is_none());
         assert!(NormRect::new(f32::NAN, 0.0, 0.2, 0.2).clamped().is_none());
         assert!(NormRect::new(1.2, 0.0, 0.2, 0.2).clamped().is_none());
+    }
+
+    const A169: f32 = 16.0 / 9.0;
+
+    fn px_aspect(r: NormRect, src: f32) -> f32 {
+        r.w * src / r.h
+    }
+
+    fn inside(r: NormRect) -> bool {
+        r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 1.0 + 1e-6 && r.y + r.h <= 1.0 + 1e-6
+    }
+
+    fn user_cam() -> NormRect {
+        NormRect::new(0.728125, 0.7416667, 0.27031255, 0.25833333)
+    }
+
+    #[test]
+    fn slot_sizes_are_even_and_sum() {
+        let mut l = PortraitLayout::default_for(Some(user_cam()), A169);
+        assert_eq!(l.slot_sizes(), (576, 1344));
+        for f in [
+            0.0,
+            0.15,
+            0.2,
+            0.3,
+            0.333,
+            0.5,
+            0.9,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            l.cam_fraction = f;
+            let (c, g) = l.slot_sizes();
+            assert_eq!(c % 2, 0, "{f}");
+            assert_eq!(g % 2, 0, "{f}");
+            assert_eq!(c + g, 1920, "{f}");
+            assert!((288..=960).contains(&c), "{f} -> {c}");
+        }
+        l.cam_fraction = 0.0;
+        assert_eq!(l.slot_sizes().0, 288);
+        l.cam_fraction = 7.0;
+        assert_eq!(l.slot_sizes().0, 960);
+        l.cam = None;
+        assert_eq!(l.slot_sizes(), (0, 1920));
+        assert_eq!(l.slot_aspect_cam(), 0.0);
+        assert!((l.slot_aspect_game() - 0.5625).abs() < 1e-6);
+    }
+
+    #[test]
+    fn slot_aspects() {
+        let l = PortraitLayout::default_for(Some(user_cam()), A169);
+        assert!((l.slot_aspect_cam() - 1080.0 / 576.0).abs() < 1e-6);
+        assert!((l.slot_aspect_game() - 1080.0 / 1344.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fit_keeps_center_and_aspect() {
+        let r = NormRect::new(0.2, 0.3, 0.4, 0.4);
+        for target in [0.5625_f32, 1.0, 1.875, 3.0] {
+            let f = PortraitLayout::fit_rect_to_aspect(r, target, A169);
+            assert!((px_aspect(f, A169) - target).abs() < 1e-4, "{target}");
+            assert!((f.x + f.w / 2.0 - 0.4).abs() < 1e-5);
+            assert!((f.y + f.h / 2.0 - 0.5).abs() < 1e-5);
+            assert!(f.w <= r.w + 1e-6 && f.h <= r.h + 1e-6);
+            assert!(inside(f));
+        }
+        // Ya con la proporción pedida: no cambia.
+        let ok = NormRect::new(0.1, 0.1, 0.2, 0.2 * A169);
+        let f = PortraitLayout::fit_rect_to_aspect(ok, 1.0, A169);
+        assert!((f.w - ok.w).abs() < 1e-5 && (f.h - ok.h).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fit_at_edges_and_degenerate() {
+        for r in [
+            NormRect::new(0.0, 0.0, 1.0, 1.0),
+            NormRect::new(0.0, 0.0, 0.3, 0.3),
+            NormRect::new(0.7, 0.7, 0.3, 0.3),
+            NormRect::new(0.9, 0.0, 0.1, 1.0),
+            NormRect::new(-0.5, -0.5, 3.0, 3.0),
+        ] {
+            for target in [0.5625_f32, 0.8036, 1.875, 4.0] {
+                for src in [A169, 1.0, 21.0 / 9.0, 4.0 / 3.0] {
+                    let f = PortraitLayout::fit_rect_to_aspect(r, target, src);
+                    assert!(inside(f), "{r:?} {target} {src} -> {f:?}");
+                    assert!(
+                        (px_aspect(f, src) - target).abs() < 1e-3,
+                        "{r:?} {target} {src} -> {f:?}"
+                    );
+                }
+            }
+        }
+        // Rectángulo inválido: fotograma completo ajustado.
+        let f = PortraitLayout::fit_rect_to_aspect(
+            NormRect::new(f32::NAN, 0.0, 0.5, 0.5),
+            0.5625,
+            A169,
+        );
+        assert!((f.h - 1.0).abs() < 1e-6 && (f.x + f.w / 2.0 - 0.5).abs() < 1e-5);
+        // Proporciones inválidas: solo se recorta.
+        let r = NormRect::new(0.1, 0.1, 0.5, 0.5);
+        assert_eq!(PortraitLayout::fit_rect_to_aspect(r, 0.0, A169), r);
+        assert_eq!(PortraitLayout::fit_rect_to_aspect(r, 1.0, f32::NAN), r);
+    }
+
+    #[test]
+    fn default_layout_for_1080p() {
+        let l = PortraitLayout::default_for(Some(user_cam()), A169);
+        assert!(l.cam_on_top);
+        assert_eq!(l.cam_fraction, 0.30);
+        let cam = l.cam.unwrap();
+        assert!((px_aspect(cam, A169) - 1.875).abs() < 1e-4);
+        assert!(inside(cam));
+        // Dentro del rectángulo guardado y centrado en él.
+        assert!(cam.x >= 0.728125 - 1e-6 && cam.y >= 0.7416667 - 1e-6);
+        let g = l.game;
+        assert!((g.h - 1.0).abs() < 1e-6 && g.y.abs() < 1e-6);
+        assert!((g.x + g.w / 2.0 - 0.5).abs() < 1e-5);
+        assert!((px_aspect(g, A169) - 1080.0 / 1344.0).abs() < 1e-4);
+        // Sin webcam: el juego a pantalla completa 9:16.
+        let n = PortraitLayout::default_for(None, A169);
+        assert_eq!(n.cam, None);
+        assert!((px_aspect(n.game, A169) - 0.5625).abs() < 1e-4);
+        assert!((n.game.h - 1.0).abs() < 1e-6);
+        // Fuente ultra ancha y fuente vertical siguen dentro del lienzo.
+        for src in [21.0 / 9.0, 9.0 / 16.0, 1.0] {
+            let l = PortraitLayout::default_for(Some(user_cam()), src);
+            assert!(inside(l.game) && l.cam.is_some_and(inside), "{src}");
+        }
+    }
+
+    #[test]
+    fn normalized_follows_cam_fraction_and_is_idempotent() {
+        let base = PortraitLayout::default_for(Some(user_cam()), A169);
+        for f in [0.15_f32, 0.2, 0.3, 0.4, 0.5] {
+            let l = PortraitLayout {
+                cam_fraction: f,
+                ..base
+            }
+            .normalized(A169);
+            let cam = l.cam.unwrap();
+            assert!(
+                (px_aspect(cam, A169) - l.slot_aspect_cam()).abs() < 1e-3,
+                "{f}"
+            );
+            assert!(
+                (px_aspect(l.game, A169) - l.slot_aspect_game()).abs() < 1e-3,
+                "{f}"
+            );
+            assert!(inside(cam) && inside(l.game));
+            let again = l.normalized(A169);
+            let (a, b) = (again.cam.unwrap(), cam);
+            assert!((a.w - b.w).abs() < 1e-5 && (a.h - b.h).abs() < 1e-5, "{f}");
+            assert!((again.game.w - l.game.w).abs() < 1e-5, "{f}");
+        }
+        // Fracción fuera de rango o NaN se acota.
+        let l = PortraitLayout {
+            cam_fraction: 0.9,
+            ..base
+        }
+        .normalized(A169);
+        assert_eq!(l.cam_fraction, 0.5);
+        let l = PortraitLayout {
+            cam_fraction: f32::NAN,
+            ..base
+        }
+        .normalized(A169);
+        assert_eq!(l.cam_fraction, 0.30);
+        // Webcam inválida: se descarta.
+        let l = PortraitLayout {
+            cam: Some(NormRect::new(0.5, 0.5, 0.0, 0.1)),
+            ..base
+        }
+        .normalized(A169);
+        assert_eq!(l.cam, None);
+        assert_eq!(l.slot_sizes(), (0, 1920));
+        // Cambiar el lado de la webcam no afecta a los rectángulos.
+        let l = PortraitLayout {
+            cam_on_top: false,
+            ..base
+        };
+        assert_eq!(l.normalized(A169), l);
+    }
+
+    #[test]
+    fn cam_at_frame_corner_stays_inside() {
+        for cam in [
+            NormRect::new(0.0, 0.0, 0.3, 0.3),
+            NormRect::new(0.7, 0.7, 0.3, 0.3),
+            NormRect::new(0.0, 0.7, 0.3, 0.3),
+        ] {
+            let l = PortraitLayout::default_for(Some(cam), A169);
+            let c = l.cam.unwrap();
+            assert!(inside(c), "{cam:?} -> {c:?}");
+            assert!(c.x >= cam.x - 1e-6 && c.x + c.w <= cam.x + cam.w + 1e-6);
+        }
+    }
+
+    #[test]
+    fn layout_serde_roundtrip_and_defaults() {
+        let l = PortraitLayout::default_for(Some(user_cam()), A169);
+        let cfg = AppConfig {
+            portrait_layout: Some(l),
+            ..AppConfig::default()
+        };
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.portrait_layout, Some(l));
+        let none = PortraitLayout::default_for(None, A169);
+        let cfg = AppConfig {
+            portrait_layout: Some(none),
+            ..AppConfig::default()
+        };
+        let back: AppConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.portrait_layout, Some(none));
+        let cfg: AppConfig = toml::from_str("max_clips = 2").unwrap();
+        assert_eq!(cfg.portrait_layout, None);
     }
 }

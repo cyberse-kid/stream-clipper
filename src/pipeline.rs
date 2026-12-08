@@ -8,7 +8,10 @@ use std::thread::JoinHandle;
 
 use crate::ai;
 use crate::media::{Ctx, MediaError, analysis, export, ffmpeg, summary};
-use crate::models::{AnalysisRequest, ExportOptions, ExportRequest, ProgressEvent, Stage};
+use crate::models::{
+    AnalysisRequest, ExportOptions, ExportRequest, OutputFormat, PortraitLayout, ProgressEvent,
+    Stage,
+};
 
 /// Motivo por el que el trabajo termina antes de tiempo.
 enum Exit {
@@ -307,20 +310,48 @@ fn run_export(
         ));
     }
     let paths = ffmpeg::resolve(req.config.ffmpeg_dir.as_deref())?;
-    let opts = ExportOptions {
+    let mut opts = ExportOptions {
         reencode: req.config.reencode_clips,
         format: req.config.output_format,
         use_gpu: req.config.use_gpu_encoder,
         webcam: req.config.webcam_rect,
         hide_webcam: req.config.hide_webcam_in_gameplay,
+        layout: None,
     };
-    if opts.format == crate::models::OutputFormat::VerticalWebcam
-        && opts.vertical().valid_webcam().is_none()
-    {
-        let _ = tx.send(ProgressEvent::Log(
-            "Formato con webcam sin zona de webcam configurada: se exporta el juego completo              con fondo desenfocado."
-                .to_string(),
-        ));
+    // Diseños de retrato ya normalizados para la fuente real (uno por clip).
+    let mut layouts: Vec<Option<PortraitLayout>> = vec![None; req.clips.len()];
+    if opts.format == OutputFormat::VerticalWebcam {
+        let src_aspect = match ffmpeg::probe_video_size(&paths, &req.input) {
+            Ok((w, h)) => w as f32 / h as f32,
+            Err(e) => {
+                let _ = tx.send(ProgressEvent::Log(format!(
+                    "No se pudo leer el tamaño del video ({e}); se asume 16:9."
+                )));
+                16.0 / 9.0
+            }
+        };
+        let global = req
+            .config
+            .portrait_layout
+            .or_else(|| {
+                req.config
+                    .webcam_rect
+                    .and_then(crate::models::NormRect::clamped)
+                    .map(|cam| PortraitLayout::default_for(Some(cam), src_aspect))
+            })
+            .unwrap_or_else(|| {
+                let _ = tx.send(ProgressEvent::Log(
+                    "Formato dividido sin webcam configurada: se exporta solo el juego, centrado a pantalla completa."
+                        .to_string(),
+                ));
+                PortraitLayout::default_for(None, src_aspect)
+            })
+            .normalized(src_aspect);
+        opts.layout = Some(global);
+        for (i, slot) in layouts.iter_mut().enumerate() {
+            let own = req.layouts.get(i).copied().flatten();
+            *slot = own.map(|l| l.normalized(src_aspect));
+        }
     }
     fs::create_dir_all(&req.output_dir)
         .map_err(|e| Exit::Failed(format!("No se pudo crear la carpeta de salida: {e}")))?;
@@ -341,13 +372,17 @@ fn run_export(
                 let mut log = |m: String| {
                     let _ = tx.send(ProgressEvent::Log(m));
                 };
+                let clip_opts = ExportOptions {
+                    layout: layouts[i].or(opts.layout),
+                    ..opts
+                };
                 export::export_clip(
                     &paths,
                     &req.input,
                     &req.output_dir,
                     i + 1,
                     suggestion,
-                    &opts,
+                    &clip_opts,
                     &mut Ctx {
                         cancel,
                         progress: &mut |_| {},
@@ -417,6 +452,7 @@ fn run_export(
                     &req.input,
                     &req.output_dir,
                     &req.clips,
+                    &layouts,
                     &opts,
                     &mut ctx,
                 )
@@ -508,6 +544,7 @@ mod tests {
             output_dir: out_dir.clone(),
             config,
             clips: vec![clip(2.0, 6.0, "uno"), clip(10.0, 14.0, "dos")],
+            layouts: vec![None, None],
         };
         let (tx, rx) = mpsc::channel();
         let handle = spawn_export(req, tx, Arc::new(AtomicBool::new(false)));
@@ -641,12 +678,14 @@ mod tests {
             &src,
             &out_a,
             &clips,
+            &[],
             &ExportOptions {
                 reencode: false,
                 format: OutputFormat::VerticalBlur,
                 use_gpu,
                 webcam: None,
                 hide_webcam: true,
+                layout: None,
             },
             &mut Ctx {
                 cancel: &AtomicBool::new(false),
@@ -674,6 +713,7 @@ mod tests {
             output_dir: out_b.clone(),
             config,
             clips: clips.clone(),
+            layouts: vec![None; clips.len()],
         };
         let sampler = RamSampler::start("b");
         let t = Instant::now();
